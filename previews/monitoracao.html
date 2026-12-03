@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Preview: animações de monitoração</title>
+<style>
+  body { background:#111; color:#ddd; font:15px/1.45 system-ui, sans-serif; margin:24px; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  .sub { color:#999; margin-bottom:20px; }
+  .row { display:flex; flex-wrap:wrap; gap:28px; }
+  .card { width:300px; }
+  canvas { width:300px; height:300px; border-radius:50%; background:#000; cursor:pointer;
+           box-shadow:0 0 0 6px #222; display:block; }
+  .name { font-weight:600; margin-top:14px; font-size:16px; }
+  code { background:#222; padding:1px 5px; border-radius:4px; color:#9cf; }
+  ul { padding-left:18px; margin:6px 0; color:#bbb; }
+</style>
+</head>
+<body>
+<h1>Animações de monitoração (preview)</h1>
+<div class="sub">Tela real: círculo de 466 px. Clique numa animação para reiniciar. Cada uma está em loop só para o preview.</div>
+<div style="margin-bottom:18px">Alvo (opcional): <input id="alvo" value="api.semidoc.com.br" maxlength="40"
+  style="background:#222;color:#fff;border:1px solid #444;border-radius:6px;padding:5px 8px;width:260px;font:inherit">
+  <span style="color:#888">mesma fonte 5x7 do firmware; até 16 caracteres em tamanho grande, até 25 no menor, depois diminui e corta</span></div>
+<div class="row">
+  <div class="card"><canvas id="down" width="466" height="466"></canvas>
+    <div class="name">Fora do ar</div>
+    <div><code>monitoring.target.down</code> → <code>fora_do_ar</code></div>
+    <ul><li>Susto: olhos arregalam e tremem</li><li>Viram um X vermelho e "caem" um pouco</li><li>Anel vermelho pulsando como alarme e seta ▼ no topo</li><li>Fica assim até chegar outro estado</li></ul></div>
+  <div class="card"><canvas id="err" width="466" height="466"></canvas>
+    <div class="name">Erro novo</div>
+    <div><code>monitoring.errors.new</code> → <code>erro</code></div>
+    <ul><li>Falha de imagem (glitch) com faixas deslocadas</li><li>Olhos âmbar franzidos, sobrancelhas em V</li><li>"!" piscando entre os olhos</li><li>Alerta passageiro: ~3 s e volta ao estado anterior</li></ul></div>
+  <div class="card"><canvas id="rec" width="466" height="466"></canvas>
+    <div class="name">Recuperado</div>
+    <div><code>monitoring.target.recovered</code> → <code>recuperado</code></div>
+    <ul><li>Parte do X vermelho do "fora do ar"</li><li>Anel verde se fecha em volta da tela</li><li>X vira olhos felizes verdes, quicando, com brilhos</li><li>~4 s de comemoração e volta para ocioso</li></ul></div>
+</div>
+<script>
+const S = 466, C = 233;
+const FONT = [[0x00,0x00,0x00,0x00,0x00],[0x00,0x00,0x5F,0x00,0x00],[0x00,0x07,0x00,0x07,0x00],[0x14,0x7F,0x14,0x7F,0x14],[0x24,0x2A,0x7F,0x2A,0x12],[0x23,0x13,0x08,0x64,0x62],[0x36,0x49,0x55,0x22,0x50],[0x00,0x05,0x03,0x00,0x00],[0x00,0x1C,0x22,0x41,0x00],[0x00,0x41,0x22,0x1C,0x00],[0x08,0x2A,0x1C,0x2A,0x08],[0x08,0x08,0x3E,0x08,0x08],[0x00,0x50,0x30,0x00,0x00],[0x08,0x08,0x08,0x08,0x08],[0x00,0x60,0x60,0x00,0x00],[0x20,0x10,0x08,0x04,0x02],[0x3E,0x51,0x49,0x45,0x3E],[0x00,0x42,0x7F,0x40,0x00],[0x42,0x61,0x51,0x49,0x46],[0x21,0x41,0x45,0x4B,0x31],[0x18,0x14,0x12,0x7F,0x10],[0x27,0x45,0x45,0x45,0x39],[0x3C,0x4A,0x49,0x49,0x30],[0x01,0x71,0x09,0x05,0x03],[0x36,0x49,0x49,0x49,0x36],[0x06,0x49,0x49,0x29,0x1E],[0x00,0x36,0x36,0x00,0x00],[0x00,0x56,0x36,0x00,0x00],[0x08,0x14,0x22,0x41,0x00],[0x14,0x14,0x14,0x14,0x14],[0x00,0x41,0x22,0x14,0x08],[0x02,0x01,0x51,0x09,0x06],[0x32,0x49,0x79,0x41,0x3E],[0x7E,0x11,0x11,0x11,0x7E],[0x7F,0x49,0x49,0x49,0x36],[0x3E,0x41,0x41,0x41,0x22],[0x7F,0x41,0x41,0x22,0x1C],[0x7F,0x49,0x49,0x49,0x41],[0x7F,0x09,0x09,0x01,0x01],[0x3E,0x41,0x41,0x51,0x32],[0x7F,0x08,0x08,0x08,0x7F],[0x00,0x41,0x7F,0x41,0x00],[0x20,0x40,0x41,0x3F,0x01],[0x7F,0x08,0x14,0x22,0x41],[0x7F,0x40,0x40,0x40,0x40],[0x7F,0x02,0x04,0x02,0x7F],[0x7F,0x04,0x08,0x10,0x7F],[0x3E,0x41,0x41,0x41,0x3E],[0x7F,0x09,0x09,0x09,0x06],[0x3E,0x41,0x51,0x21,0x5E],[0x7F,0x09,0x19,0x29,0x46],[0x46,0x49,0x49,0x49,0x31],[0x01,0x01,0x7F,0x01,0x01],[0x3F,0x40,0x40,0x40,0x3F],[0x1F,0x20,0x40,0x20,0x1F],[0x7F,0x20,0x18,0x20,0x7F],[0x63,0x14,0x08,0x14,0x63],[0x03,0x04,0x78,0x04,0x03],[0x61,0x51,0x49,0x45,0x43],[0x00,0x7F,0x41,0x41,0x00],[0x02,0x04,0x08,0x10,0x20],[0x00,0x41,0x41,0x7F,0x00],[0x04,0x02,0x01,0x02,0x04],[0x40,0x40,0x40,0x40,0x40],[0x00,0x01,0x02,0x04,0x00],[0x20,0x54,0x54,0x54,0x78],[0x7F,0x48,0x44,0x44,0x38],[0x38,0x44,0x44,0x44,0x20],[0x38,0x44,0x44,0x48,0x7F],[0x38,0x54,0x54,0x54,0x18],[0x08,0x7E,0x09,0x01,0x02],[0x08,0x14,0x54,0x54,0x3C],[0x7F,0x08,0x04,0x04,0x78],[0x00,0x44,0x7D,0x40,0x00],[0x20,0x40,0x44,0x3D,0x00],[0x00,0x7F,0x10,0x28,0x44],[0x00,0x41,0x7F,0x40,0x00],[0x7C,0x04,0x18,0x04,0x78],[0x7C,0x08,0x04,0x04,0x78],[0x38,0x44,0x44,0x44,0x38],[0x7C,0x14,0x14,0x14,0x08],[0x08,0x14,0x14,0x18,0x7C],[0x7C,0x08,0x04,0x04,0x08],[0x48,0x54,0x54,0x54,0x20],[0x04,0x3F,0x44,0x40,0x20],[0x3C,0x40,0x40,0x20,0x7C],[0x1C,0x20,0x40,0x20,0x1C],[0x3C,0x40,0x30,0x40,0x3C],[0x44,0x28,0x10,0x28,0x44],[0x0C,0x50,0x50,0x50,0x3C],[0x44,0x64,0x54,0x4C,0x44],[0x00,0x08,0x36,0x41,0x00],[0x00,0x00,0x7F,0x00,0x00],[0x00,0x41,0x36,0x08,0x00],[0x10,0x08,0x08,0x10,0x08]];
+// nome do alvo embaixo dos olhos, com a fonte de pixels do firmware (sem acentos)
+function target(ctx, color, alpha) {
+  let s = document.getElementById('alvo').value.normalize('NFD').replace(/[̀-ͯ]/g, '');
+  if (!s || alpha < 0.01) return;
+  const top = 340, R = 196;  // R: fica por dentro do anel da borda (raio 214)
+  const fit = (k) => Math.floor((2*Math.sqrt(R*R - (top + 7*k - C)**2) - 8) / (6*k));
+  let k = 3, maxc = fit(3);
+  if (s.length > maxc) { k = 2; maxc = fit(2); }
+  if (s.length > maxc) s = s.slice(0, maxc - 2) + '..';  // cortado: termina em ..
+  const cw = 6*k, x0 = Math.round(C - (s.length*cw - k)/2);
+  ctx.fillStyle = rgb(color, alpha);
+  for (let i = 0; i < s.length; i++) {
+    let code = s.charCodeAt(i); if (code < 32 || code > 126) code = 63;
+    const g = FONT[code - 32];
+    for (let col = 0; col < 5; col++) for (let row = 0; row < 7; row++)
+      if ((g[col] >> row) & 1) ctx.fillRect(x0 + i*cw + col*k, top + row*k, k, k);
+  }
+}
+const IDLE = [0,190,255], RED = [255,55,55], AMBER = [255,165,30], GREEN = [70,255,150], WHITE = [235,245,255];
+const clamp = (x,a=0,b=1) => Math.min(b, Math.max(a, x));
+const smooth = x => { x = clamp(x); return x*x*(3-2*x); };
+const lerp = (a,b,t) => a + (b-a)*t;
+const mix = (c1,c2,t) => c1.map((v,i) => lerp(v, c2[i], t));
+const rgb = (c,a=1) => `rgba(${c[0]|0},${c[1]|0},${c[2]|0},${a})`;
+
+// olho igual ao do firmware: retângulo arredondado, pálpebra por reta, recorte "feliz"
+function eye(ctx, o) {
+  const { cx, cy, w, h } = o;
+  if (w < 1 || h < 1) return;
+  ctx.save();
+  if (o.lid) {  // mantém só o que fica abaixo da reta y = lidY + (x-cx)*slope
+    const L = 160;
+    ctx.beginPath();
+    ctx.moveTo(cx - L, o.lidY - L*o.slope); ctx.lineTo(cx + L, o.lidY + L*o.slope);
+    ctx.lineTo(cx + L, S + 50); ctx.lineTo(cx - L, S + 50); ctx.closePath(); ctx.clip();
+  }
+  if (o.carve > 0.01) {  // olho em arco: um círculo recorta a parte de baixo
+    const cr = w*0.75, ccy = cy + h/2 + cr - o.carve*h*0.62;
+    ctx.beginPath(); ctx.rect(0, 0, S, S); ctx.arc(cx, ccy, cr, 0, Math.PI*2); ctx.clip('evenodd');
+  }
+  ctx.fillStyle = rgb(o.color, o.alpha ?? 1);
+  ctx.beginPath(); ctx.roundRect(cx - w/2, cy - h/2, w, h, Math.min(o.r ?? 38, w/2, h/2)); ctx.fill();
+  ctx.restore();
+}
+function brow(ctx, x1, y1, x2, y2, color, alpha) {
+  ctx.strokeStyle = rgb(color, alpha); ctx.lineWidth = 14; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+}
+function xmark(ctx, cx, cy, k, color, alpha=1) {
+  if (k < 1) return;
+  ctx.strokeStyle = rgb(color, alpha); ctx.lineWidth = 24; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(cx-k, cy-k); ctx.lineTo(cx+k, cy+k);
+  ctx.moveTo(cx+k, cy-k); ctx.lineTo(cx-k, cy+k); ctx.stroke();
+}
+function ring(ctx, color, alpha, a0 = -Math.PI/2, a1 = a0 + Math.PI*2, width = 10) {
+  if (alpha < 0.01) return;
+  ctx.strokeStyle = rgb(color, alpha); ctx.lineWidth = width; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.arc(C, C, 214, a0, a1); ctx.stroke();
+}
+function star(ctx, x, y, R, rot, color, alpha) {
+  if (R < 0.5 || alpha < 0.01) return;
+  ctx.fillStyle = rgb(color, alpha); ctx.beginPath();
+  for (let i = 0; i < 8; i++) {
+    const a = rot + i*Math.PI/4, r = i % 2 ? R*0.28 : R;
+    ctx.lineTo(x + Math.cos(a)*r, y + Math.sin(a)*r);
+  }
+  ctx.closePath(); ctx.fill();
+}
+// os dois olhos com o mesmo conjunto de parâmetros (como o struct Face do firmware)
+function face(ctx, f) {
+  for (const sgn of [-1, 1]) {
+    const cx = C + sgn*95 + (f.dx||0), cy = C + (f.dy||0) + sgn*(f.tilt||0);
+    const hh = f.h/2, slope = -sgn*Math.tan(f.slant||0);
+    eye(ctx, { cx, cy, w: f.w, h: f.h, r: f.r ?? 38, color: f.color, alpha: f.alpha,
+               lid: (f.lid||0) > 0.01, lidY: cy - hh + (f.lid||0)*2*hh, slope, carve: f.carve||0 });
+    if ((f.brow||0) > 0.01) {
+      const half = f.w*0.45, by = cy - hh - 26 - (f.lift||0), ang = f.browAng||0;
+      const inner = cx - sgn*half, outer = cx + sgn*half;
+      brow(ctx, inner, by - Math.sin(ang)*half, outer, by + Math.sin(ang)*half, f.color, f.brow);
+    }
+  }
+}
+const base = () => ({ w:110, h:150, r:38, color:IDLE, dx:0, dy:0 });
+
+// ---------------------------------------------------------------- fora do ar
+function drawDown(ctx, t) {
+  const surprise = t < 0.35 ? smooth(t/0.15) : 1 - smooth((t-0.35)/0.3);
+  const p = smooth((t-0.35)/0.45);                 // olho -> X
+  const shake = t < 0.7 ? Math.sin(t*55)*16*Math.exp(-t*4) : 0;
+  const drop = 26*smooth((t-0.4)/0.5);
+  let col = t < 0.15 ? mix(IDLE, WHITE, t/0.15) : mix(WHITE, RED, smooth((t-0.15)/0.45));
+  const sway = t > 1.2 ? Math.sin((t-1.2)*1.6)*4 : 0;
+  const f = { ...base(), color: col, w: 110 + 18*surprise, h: (150 + 30*surprise)*(1-p),
+              dx: shake + sway, dy: drop, tilt: 6*p };
+  face(ctx, f);
+  for (const sgn of [-1, 1])
+    xmark(ctx, C + sgn*95 + f.dx, C + drop + sgn*f.tilt, 42*p, col);
+  const pulse = t > 0.7 ? 0.5 + 0.5*Math.sin((t-0.7)*Math.PI*2*1.1) : 0;
+  ring(ctx, RED, t > 0.7 ? 0.2 + 0.75*pulse : 0, undefined, undefined, 10 + 4*pulse);
+  target(ctx, RED, smooth((t-0.6)/0.3));
+  if (t > 0.8) {  // seta para baixo no topo
+    const a = 0.3 + 0.7*pulse, y = 82 + 6*pulse;
+    ctx.fillStyle = rgb(RED, a); ctx.beginPath();
+    ctx.moveTo(C-26, y-14); ctx.lineTo(C+26, y-14); ctx.lineTo(C, y+18); ctx.closePath(); ctx.fill();
+  }
+}
+
+// ---------------------------------------------------------------- erro novo
+const off = document.createElement('canvas'); off.width = off.height = S;
+function drawErr(ctx, t) {
+  const back = smooth((t-3.3)/0.5);               // volta ao estado anterior (aqui: ocioso)
+  const on = smooth(t/0.12) * (1-back);
+  const col = mix(IDLE, AMBER, on);
+  const g = off.getContext('2d'); g.clearRect(0, 0, S, S);
+  face(g, { ...base(), color: col, w: 118, h: 140, lid: 0.30*on, slant: 0.34*on,
+            brow: on, lift: 4, browAng: -0.32*on, dy: 6*on });
+  const bang = t > 0.5 && t < 3.3 && Math.floor(t*4) % 2 === 0;   // "!" piscando
+  if (bang || (t > 0.12 && t < 0.5)) {
+    g.fillStyle = rgb(AMBER); g.beginPath(); g.roundRect(C-9, C-50, 18, 68, 9); g.fill();
+    g.beginPath(); g.arc(C, C+42, 10, 0, Math.PI*2); g.fill();
+  }
+  ring(g, AMBER, t < 0.7 ? 1 - t/0.7 : 0, undefined, undefined, 14);
+  target(g, AMBER, on);
+  const glitch = (t < 0.55) || (t > 1.9 && t < 2.0);
+  if (!glitch) { ctx.drawImage(off, 0, 0); return; }
+  // glitch: faixas da imagem deslocadas na horizontal (no firmware: deslocar as faixas de render)
+  let y = 0;
+  while (y < S) {
+    const h = 6 + Math.random()*26, dx = Math.random() < 0.45 ? (Math.random()-0.5)*70 : 0;
+    ctx.drawImage(off, 0, y, S, h, dx, y, S, h);
+    if (dx && Math.random() < 0.5) { ctx.globalAlpha = 0.5; ctx.drawImage(off, 0, y, S, h, dx*1.6, y, S, h); ctx.globalAlpha = 1; }
+    y += h;
+  }
+  if (Math.random() < 0.3) { ctx.fillStyle = 'rgba(255,170,40,0.08)'; ctx.fillRect(0, 0, S, S); }
+}
+
+// ---------------------------------------------------------------- recuperado
+function drawRec(ctx, t) {
+  const p = smooth((t-0.9)/0.45);                 // X -> olho
+  const happy = smooth((t-1.15)/0.3) * (1 - smooth((t-4.2)/0.5));
+  const col = mix(mix(RED, GREEN, smooth((t-0.8)/0.5)), IDLE, smooth((t-4.2)/0.5));
+  const bounce = t > 1.3 && t < 3.9 ? -Math.abs(Math.sin((t-1.3)*6))*13 : 0;
+  const pre = t < 0.7 ? Math.sin(t*9)*2 : 0;
+  const f = { ...base(), color: col, w: 118, r: 50, h: 150*p, carve: happy, dy: 26*(1-p) + bounce + pre, tilt: 6*(1-p) };
+  face(ctx, f);
+  for (const sgn of [-1, 1]) xmark(ctx, C + sgn*95, C + 26*(1-p) + sgn*6*(1-p), 42*(1-p), col);
+  // anel verde se fechando a partir do topo
+  const sweep = smooth((t-0.6)/0.8), fade = 1 - smooth((t-3.2)/0.6);
+  ring(ctx, GREEN, 0.95*fade, -Math.PI/2, -Math.PI/2 + Math.PI*2*sweep, 12);
+  if (t < 0.7) ring(ctx, RED, 0.35);
+  target(ctx, mix(RED, GREEN, smooth((t-0.8)/0.5)), 1 - smooth((t-4.2)/0.5));
+  // brilhos
+  const spots = [[-175,-95],[-40,-150],[150,-120],[185,40],[-170,70],[40,140]];
+  spots.forEach(([x, y], i) => {
+    const ti = t - (1.25 + i*0.12);
+    if (ti < 0) return;
+    const s = ti < 0.25 ? smooth(ti/0.25)*1.25 : 1.25 - 0.25*smooth((ti-0.25)/0.2);
+    star(ctx, C + x, C + y, 16*s, ti*2, [255,255,200], 1 - smooth((t-3.2)/0.6));
+  });
+}
+
+const anims = [['down', drawDown, 6.5], ['err', drawErr, 4.5], ['rec', drawRec, 5.5]];
+const starts = {};
+for (const [id] of anims) {
+  starts[id] = performance.now();
+  document.getElementById(id).onclick = () => starts[id] = performance.now();
+}
+function frame(now) {
+  for (const [id, fn, T] of anims) {
+    const ctx = document.getElementById(id).getContext('2d');
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, S, S);
+    fn(ctx, ((now - starts[id]) / 1000) % T);
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

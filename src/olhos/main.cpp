@@ -1,11 +1,13 @@
 // Olhos de robô: protótipo das animações de estado de um agente de IA.
 //
-// Estados: ocioso, aguardando, processando, feliz, confuso.
+// Estados do agente: ocioso, aguardando, processando, feliz, confuso.
+// Monitoração: fora_do_ar (fica), erro (~3 s e volta ao anterior), recuperado
+// (~4 s e vai para ocioso); aceitam o nome do alvo, mostrado embaixo dos olhos.
 // - Rede (se wifi_secrets.h existir): http://olhos.local, ver rede.cpp
 // - Sem Wi-Fi configurado: passa sozinho pelos estados a cada 7 s
 // - Toque na tela: pula para o próximo estado
-// - Serial (115200): nome do estado ou 1..5 e Enter; "auto" liga/desliga a
-//   troca automática
+// - Serial (115200): nome do estado (ou 1..8), opcionalmente seguido do alvo,
+//   e Enter; "auto" liga/desliga a troca automática
 //
 // Desenho: a tela é renderizada em faixas de STRIP linhas em buffers na RAM
 // interna (2 buffers: enquanto um vai por DMA, o outro é desenhado). As formas
@@ -262,8 +264,23 @@ static void draw_wifi(uint16_t *buf, int y0, int rows, float px, float py, float
 }
 
 // ---------------------------------------------------------------- estados
-enum State { IDLE, WAITING, THINKING, HAPPY, CONFUSED, NSTATES };
-static const char *STATE_NAMES[NSTATES] = {"ocioso", "aguardando", "processando", "feliz", "confuso"};
+enum State { IDLE, WAITING, THINKING, HAPPY, CONFUSED, ST_DOWN, ST_ERROR, ST_RECOVERED, NSTATES };
+static const char *STATE_NAMES[NSTATES] = {"ocioso", "aguardando", "processando", "feliz", "confuso",
+                                           "fora_do_ar", "erro", "recuperado"};
+// nomes de eventos de monitoração aceitos no lugar do estado
+static const struct { const char *event; State state; } EVENT_ALIASES[] = {
+  {"monitoring.target.down", ST_DOWN},
+  {"monitoring.errors.new", ST_ERROR},
+  {"monitoring.target.recovered", ST_RECOVERED},
+};
+static const float ERROR_SECS = 3.3f, RECOVERED_SECS = 4.2f;  // estados passageiros
+
+static const Color C_RED = {255, 55, 55}, C_AMBER = {255, 165, 30}, C_GREEN = {70, 255, 150},
+                   C_WHITE = {235, 245, 255}, C_SPARK = {255, 255, 200};
+static inline float smooth01(float x) { x = constrain(x, 0.f, 1.f); return x * x * (3.f - 2.f * x); }
+static inline Color mixc(Color a, Color b, float t) {
+  return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t};
+}
 
 // tudo float para poder interpolar campo a campo
 struct Face {
@@ -277,6 +294,7 @@ struct Face {
   float tilt;                // inclinação da cabeça (px de desnível entre olhos)
   float cr, cg, cb;          // cor
   float ring;                // opacidade do anel de processamento
+  float xm;                  // 0..1 olhos viram X (fora do ar)
 };
 static_assert(sizeof(Face) % sizeof(float) == 0, "Face deve conter só floats");
 
@@ -302,6 +320,18 @@ static Face target_for(State s) {
       f.scaleL = 1.15f; f.scaleR = 0.82f;
       f.brow = 1; f.liftL = 24; f.liftR = 0; f.angL = 0.25f; f.angR = -0.25f;
       f.tilt = -6; f.cr = 255; f.cg = 150; f.cb = 60;
+      break;
+    case ST_DOWN:  // olhos viram X vermelho (a sequência fica em build_shapes)
+      f.xm = 1; f.cr = C_RED.r; f.cg = C_RED.g; f.cb = C_RED.b;
+      break;
+    case ST_ERROR:  // franzidos, sobrancelhas em V, âmbar
+      f.w = 118; f.h = 140; f.lid = 0.30f; f.slant = 0.34f;
+      f.brow = 1; f.liftL = f.liftR = 4; f.angL = f.angR = -0.32f;
+      f.cr = C_AMBER.r; f.cg = C_AMBER.g; f.cb = C_AMBER.b;
+      break;
+    case ST_RECOVERED:  // de X para olhos felizes (cor e tempo em build_shapes)
+      f.w = 118; f.r = 50; f.happy = 1;
+      f.cr = C_GREEN.r; f.cg = C_GREEN.g; f.cb = C_GREEN.b;
       break;
     default: break;
   }
@@ -332,19 +362,56 @@ static uint16_t *img_fb;  // N x N, RGB565 com bytes trocados, na PSRAM
 static bool img_active = false, img_drawn = false;
 static uint32_t img_until = 0;
 
-static void set_state(State s) {
+// nome do alvo (monitoração) mostrado embaixo dos olhos; só ASCII, a fonte não tem acentos
+static char alvo[41] = "";
+// "erro" é passageiro: guarda para onde voltar
+static State error_return = IDLE;
+static char error_return_alvo[41] = "";
+
+static void set_alvo(char *dst, const char *src) {
+  // UTF-8 -> ASCII: letras acentuadas (U+00C0..U+00FF) viram a letra sem acento
+  static const char LATIN1[] = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYTsaaaaaaaceeeeiiiidnooooo/ouuuuyty";
+  int n = 0;
+  for (const uint8_t *p = (const uint8_t *)src; *p && n < 40; p++) {
+    uint8_t ch = *p;
+    if (ch == 0xC3 && p[1] >= 0x80 && p[1] <= 0xBF) { dst[n++] = LATIN1[*++p - 0x80]; continue; }
+    if (ch >= 0x80) {  // outro caractere multibyte: pula os bytes de continuação
+      while ((p[1] & 0xC0) == 0x80) p++;
+      dst[n++] = '?';
+      continue;
+    }
+    dst[n++] = ch < 32 ? ' ' : (char)ch;
+  }
+  dst[n] = 0;
+}
+
+static void set_state(State s, const char *alvo_new = "") {
+  if (s == ST_ERROR && state != ST_ERROR) {  // lembra o estado (e o alvo) de antes do alerta
+    error_return = state == ST_RECOVERED ? IDLE : state;
+    strcpy(error_return_alvo, alvo);
+  }
   img_active = false;
   state_serial++;
   state = s;
   state_t = 0;
   last_change = millis();
-  Serial.printf("estado: %s\n", STATE_NAMES[s]);
+  set_alvo(alvo, alvo_new);
+  if (alvo[0]) Serial.printf("estado: %s (%s)\n", STATE_NAMES[s], alvo);
+  else Serial.printf("estado: %s\n", STATE_NAMES[s]);
 }
 
 static float frand(float a, float b) { return a + (b - a) * (esp_random() / 4294967295.f); }
 
 static void update(float dt) {
   state_t += dt;
+  // estados passageiros voltam sozinhos
+  if (state == ST_ERROR && state_t > ERROR_SECS) {
+    char a[41];
+    strcpy(a, error_return_alvo);
+    set_state(error_return, a);
+  } else if (state == ST_RECOVERED && state_t > RECOVERED_SECS) {
+    set_state(IDLE);
+  }
 
   Face tgt = target_for(state);
   float k = 1.f - expf(-dt * 9.f);
@@ -370,14 +437,15 @@ static void update(float dt) {
     } break;
     case HAPPY: look_tx = 0; look_ty = 0; break;
     case CONFUSED: look_tx = -12; look_ty = -6; break;
-    default: break;
+    case ST_ERROR: look_tx = 0; look_ty = 6; break;
+    default: look_tx = 0; look_ty = 0; break;
   }
   float kl = 1.f - expf(-dt * 12.f);  // movimento rápido, tipo sacada
   look_x += (look_tx - look_x) * kl;
   look_y += (look_ty - look_y) * kl;
 
-  // piscar (fora do estado feliz)
-  if (blink_ph < 0 && state != HAPPY) {
+  // piscar (fora dos estados com animação própria)
+  if (blink_ph < 0 && state <= CONFUSED && state != HAPPY) {
     blink_in -= dt;
     if (blink_in <= 0) {
       blink_ph = 0;
@@ -400,9 +468,66 @@ static void update(float dt) {
 static EyeShape eyes[2];
 static BrowShape brows[2];
 
+// extras das animações de monitoração (preenchidos em build_shapes, usados em render)
+static BrowShape xarms[4];  // X dos olhos: 2 traços por olho
+static Color draw_col;
+static Color fx_ring_col, fx_text_col;
+static float fx_ring_alpha, fx_ring_sweep, fx_arrow, fx_arrow_y, fx_bang, fx_spark_t, fx_text_alpha;
+static bool fx_glitch;
+
 static void build_shapes() {
   float blink = blink_ph >= 0 ? sinf(PI * blink_ph) : 0.f;
   float x_off = 0, y_off = 0, brow_pop = 0;
+  Face f = cur;  // cópia: as animações de monitoração mexem por cima
+  Color col = {f.cr, f.cg, f.cb};
+  float p = f.xm;  // 0..1 olho -> X
+  const float t = state_t;
+  fx_ring_alpha = 0; fx_ring_sweep = 1; fx_arrow = 0; fx_bang = 0; fx_spark_t = -1;
+  fx_text_alpha = 1; fx_glitch = false;
+  switch (state) {
+    case ST_DOWN: {  // susto (arregala, treme, clarão branco), vira X vermelho e cai; alarme pulsando
+      float surprise = t < 0.35f ? smooth01(t / 0.15f) : 1.f - smooth01((t - 0.35f) / 0.3f);
+      p = fminf(f.xm, smooth01((t - 0.35f) / 0.45f));
+      if (t < 0.7f) x_off = sinf(t * 55.f) * 16.f * expf(-t * 4.f);
+      if (t > 1.2f) x_off += sinf((t - 1.2f) * 1.6f) * 4.f;
+      f.w += 18.f * surprise; f.h += 30.f * surprise;
+      float flash = t < 0.15f ? t / 0.15f : 1.f - smooth01((t - 0.15f) / 0.45f);
+      col = mixc(col, C_WHITE, flash);
+      float pulse = t > 0.7f ? 0.5f + 0.5f * sinf((t - 0.7f) * 2.f * PI * 1.1f) : 0.f;
+      fx_ring_col = C_RED;
+      fx_ring_alpha = t > 0.7f ? 0.2f + 0.75f * pulse : 0.f;
+      fx_arrow = t > 0.8f ? 0.3f + 0.7f * pulse : 0.f;
+      fx_arrow_y = 6.f * pulse;
+      fx_text_col = C_RED;
+      fx_text_alpha = smooth01((t - 0.6f) / 0.3f);
+    } break;
+    case ST_ERROR:  // glitch, olhos franzidos e "!" piscando
+      fx_glitch = t < 0.55f || (t > 1.9f && t < 2.0f);
+      fx_bang = ((t > 0.12f && t < 0.5f) || (t >= 0.5f && ((int)(t * 4.f)) % 2 == 0)) ? 1.f : 0.f;
+      fx_ring_col = C_AMBER;
+      fx_ring_alpha = t < 0.7f ? 1.f - t / 0.7f : 0.f;
+      fx_text_col = C_AMBER;
+      break;
+    case ST_RECOVERED:  // X vermelho -> anel verde se fecha -> olhos felizes quicando com brilhos
+      p = 1.f - smooth01((t - 0.9f) / 0.45f);
+      f.happy = smooth01((t - 1.15f) / 0.3f);
+      col = mixc(C_RED, C_GREEN, smooth01((t - 0.8f) / 0.5f));
+      if (t > 1.3f && t < 3.9f) y_off = -fabsf(sinf((t - 1.3f) * 6.f)) * 13.f;
+      fx_ring_col = C_GREEN;
+      fx_ring_sweep = smooth01((t - 0.6f) / 0.8f);
+      fx_ring_alpha = 0.95f * (1.f - smooth01((t - 3.2f) / 0.6f));
+      fx_spark_t = t;
+      fx_text_col = col;
+      break;
+    default:
+      fx_text_col = col;
+      break;
+  }
+  // olho -> X: a altura encolhe, o X cresce e o rosto "cai" um pouco
+  f.h *= 1.f - p;
+  y_off += 26.f * p;
+  f.tilt += 6.f * p;
+  draw_col = col;
   if (state == HAPPY) y_off = -fabsf(sinf(state_t * 5.5f)) * 12.f;  // quicando
   if (state == WAITING) {  // a cada 2,8 s as sobrancelhas dão um pulinho
     float p = fmodf(state_t, 2.8f);
@@ -415,34 +540,40 @@ static void build_shapes() {
 
   for (int i = 0; i < 2; i++) {
     float sgn = i == 0 ? -1.f : 1.f;  // 0 = esquerdo, 1 = direito
-    float scale = i == 0 ? cur.scaleL : cur.scaleR;
+    float scale = i == 0 ? f.scaleL : f.scaleR;
     EyeShape &e = eyes[i];
     e.cx = N / 2.f + sgn * 95.f + look_x + x_off;
-    e.cy = N / 2.f + look_y + y_off + sgn * cur.tilt;
-    e.hw = cur.w * 0.5f * scale;
-    float hh_full = cur.h * 0.5f * scale;
+    e.cy = N / 2.f + look_y + y_off + sgn * f.tilt;
+    e.hw = f.w * 0.5f * scale;
+    float hh_full = f.h * 0.5f * scale;
     e.hh = fmaxf(hh_full * (1.f - 0.92f * blink), 3.f);
-    e.r = fminf(cur.r * scale, fminf(e.hw, e.hh));
+    e.r = fminf(f.r * scale, fminf(e.hw, e.hh));
+    if (hh_full < 2.f) e.hw = 0;  // virou X: não desenha o olho
 
-    e.lid = cur.lid > 0.01f;
-    e.slope = -sgn * tanf(cur.slant);
-    e.lid_y = e.cy - e.hh + cur.lid * 2.f * e.hh;
+    e.lid = f.lid > 0.01f;
+    e.slope = -sgn * tanf(f.slant);
+    e.lid_y = e.cy - e.hh + f.lid * 2.f * e.hh;
     e.lid_norm = 1.f / sqrtf(1.f + e.slope * e.slope);
 
-    e.carve = cur.happy > 0.01f;
+    e.carve = f.happy > 0.01f;
     e.carve_r = e.hw * 1.5f;
-    e.carve_cy = e.cy + e.hh + e.carve_r - cur.happy * e.hh * 1.25f;
+    e.carve_cy = e.cy + e.hh + e.carve_r - f.happy * e.hh * 1.25f;
 
     BrowShape &b = brows[i];
-    float lift = (i == 0 ? cur.liftL : cur.liftR) + brow_pop;
-    float ang = i == 0 ? cur.angL : cur.angR;
+    float lift = (i == 0 ? f.liftL : f.liftR) + brow_pop;
+    float ang = i == 0 ? f.angL : f.angR;
     float by = e.cy - hh_full - 26.f - lift;
     float half = e.hw * 0.85f;
     float inner_x = e.cx - sgn * half, outer_x = e.cx + sgn * half;
     b.ax = inner_x; b.ay = by - sinf(ang) * half;
     b.bx = outer_x; b.by = by + sinf(ang) * half;
     b.th = 7.f;
-    b.alpha = cur.brow;
+    b.alpha = f.brow;
+
+    float k = 42.f * p;  // X
+    float xcx = e.cx, xcy = N / 2.f + look_y + y_off + sgn * f.tilt;
+    xarms[i * 2] = {xcx - k, xcy - k, xcx + k, xcy + k, 12.f, p > 0.02f ? 1.f : 0.f};
+    xarms[i * 2 + 1] = {xcx + k, xcy - k, xcx - k, xcy + k, 12.f, p > 0.02f ? 1.f : 0.f};
   }
 }
 
@@ -564,9 +695,96 @@ static bool show_image(const uint8_t *jpg, size_t len, float secs, String &msg) 
   return true;
 }
 
+// anel cheio na borda, de 0 a sweep (0..1) em sentido horário a partir do topo
+static void draw_ring_arc(uint16_t *buf, int y0, int rows, float sweep, float alpha, Color c) {
+  uint32_t lim = sweep >= 0.999f ? 65536u : (uint32_t)(fmaxf(sweep, 0.f) * 65536.f);
+  float a = alpha * (1.f / 255.f);
+  for (int sy = y0; sy < y0 + rows; sy++) {
+    uint16_t *row = buf + (sy - y0) * N;
+    for (int i = ring_row[sy]; i < ring_row[sy + 1]; i++) {
+      uint16_t prog = ring_ang[i] - 16384;  // 16384 = topo
+      if (prog >= lim) continue;
+      float cov = ring_cov[i] * a;
+      blend_max(row + ring_x[i], c.r * cov, c.g * cov, c.b * cov);
+    }
+  }
+}
+
+// glitch: desloca faixas de linhas para os lados (muda a cada quadro)
+static uint32_t glitch_seed = 0;
+static void glitch_strip(uint16_t *buf, int y0, int rows) {
+  for (int r = 0; r < rows; r++) {
+    uint32_t band = (uint32_t)(y0 + r + (glitch_seed & 15)) / 14;
+    uint32_t h = band * 2654435761u ^ glitch_seed * 40503u;
+    h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
+    if (h % 100 >= 45) continue;
+    int dx = (int)((h >> 8) % 71) - 35;
+    uint16_t *row = buf + r * N;
+    if (dx > 0) { memmove(row + dx, row, (N - dx) * 2); memset(row, 0, dx * 2); }
+    else if (dx < 0) { dx = -dx; memmove(row, row + dx, (N - dx) * 2); memset(row + N - dx, 0, dx * 2); }
+  }
+}
+
+// nome do alvo embaixo dos olhos: grande até caber, depois menor, depois cortado com ".."
+static void draw_alvo(uint16_t *buf, int y0, int rows, Color c, float alpha) {
+  const float top = 340.f, R = 196.f;  // R: por dentro do anel da borda
+  if (!alvo[0] || alpha < 0.01f || y0 + rows < top || y0 > top + 21) return;
+  auto fit = [&](int k) {
+    float dy = top + 7 * k - N / 2.f;
+    return (int)((2.f * sqrtf(fmaxf(R * R - dy * dy, 0.f)) - 8.f) / (6 * k));
+  };
+  int len = strlen(alvo), k = 3, maxc = fit(3);
+  if (len > maxc) { k = 2; maxc = fit(2); }
+  char s[41];
+  strcpy(s, alvo);
+  if (len > maxc) { s[maxc - 2] = '.'; s[maxc - 1] = '.'; s[maxc] = 0; }
+  draw_text(buf, y0, rows, s, N / 2.f, top, k, 1e9f, c, alpha);
+}
+
+static void draw_effects(uint16_t *buf, int y0, int rows) {
+  const float cx = N / 2.f;
+  for (const BrowShape &b : xarms)
+    if (b.alpha > 0.01f)
+      draw_sdf(buf, y0, rows, fminf(b.ax, b.bx) - b.th, fminf(b.ay, b.by) - b.th,
+               fmaxf(b.ax, b.bx) + b.th, fmaxf(b.ay, b.by) + b.th, draw_col, b.alpha,
+               [&b](float x, float y) { return brow_sdf(b, x, y); });
+  if (fx_arrow > 0.01f) {  // seta para baixo no topo
+    float ty = 68.f + fx_arrow_y;
+    draw_sdf(buf, y0, rows, cx - 27, ty - 1, cx + 27, ty + 33, C_RED, fx_arrow, [&](float x, float y) {
+      const float hw = 26.f, h = 32.f, inv = 1.f / sqrtf(h * h + hw * hw);
+      float dx = fabsf(x - cx), dy = y - ty;
+      return fmaxf(-dy, (dx * h + dy * hw - hw * h) * inv);
+    });
+  }
+  if (fx_bang > 0.01f) {  // "!" entre os olhos
+    EyeShape bar = {cx, N / 2.f - 10, 9, 34, 9, false, 0, 0, 0, false, 0, 0};
+    draw_sdf(buf, y0, rows, cx - 9, bar.cy - 34, cx + 9, bar.cy + 34, draw_col, fx_bang,
+             [&bar](float x, float y) { return eye_sdf(bar, x, y); });
+    float dy0 = N / 2.f + 48;
+    draw_sdf(buf, y0, rows, cx - 10, dy0 - 10, cx + 10, dy0 + 10, draw_col, fx_bang, [&](float x, float y) {
+      return sqrtf((x - cx) * (x - cx) + (y - dy0) * (y - dy0)) - 10.f;
+    });
+  }
+  if (fx_spark_t >= 0) {  // brilhos estourando em volta
+    static const int16_t SPOTS[6][2] = {{-175, -95}, {-40, -150}, {150, -120}, {185, 40}, {-170, 70}, {40, 140}};
+    float fade = 1.f - smooth01((fx_spark_t - 3.2f) / 0.6f);
+    for (int i = 0; i < 6; i++) {
+      float ti = fx_spark_t - (1.25f + i * 0.12f);
+      if (ti < 0 || fade < 0.01f) continue;
+      float s = ti < 0.25f ? smooth01(ti / 0.25f) * 1.25f : 1.25f - 0.25f * smooth01((ti - 0.25f) / 0.2f);
+      float R = 16.f * s, th = 3.f * s + 0.5f, px = cx + SPOTS[i][0], py = N / 2.f + SPOTS[i][1];
+      float ca = cosf(ti * 2.f) * R, sa = sinf(ti * 2.f) * R;
+      BrowShape a = {px - ca, py - sa, px + ca, py + sa, th, 1}, b = {px + sa, py - ca, px - sa, py + ca, th, 1};
+      draw_sdf(buf, y0, rows, px - R - th, py - R - th, px + R + th, py + R + th, C_SPARK, fade,
+               [&](float x, float y) { return fminf(brow_sdf(a, x, y), brow_sdf(b, x, y)); });
+    }
+  }
+}
+
 static void render() {
   build_shapes();
-  Color col = {cur.cr, cur.cg, cur.cb};
+  glitch_seed++;
+  Color col = draw_col;
   for (int y0 = 0; y0 < LCD_H; y0 += STRIP) {
     int rows = min(STRIP, LCD_H - y0);
     xSemaphoreTake(free_bufs, portMAX_DELAY);
@@ -575,40 +793,54 @@ static void render() {
     memset(buf, 0, N * rows * 2);
 
     if (cur.ring > 0.01f) draw_ring(buf, y0, rows, ring_head, cur.ring, col);
+    if (fx_ring_alpha > 0.01f) draw_ring_arc(buf, y0, rows, fx_ring_sweep, fx_ring_alpha, fx_ring_col);
+    if (state == ST_RECOVERED && state_t < 0.7f) draw_ring_arc(buf, y0, rows, 1.f, 0.35f, C_RED);
     for (int i = 0; i < 2; i++) {
       const EyeShape &e = eyes[i];
-      draw_sdf(buf, y0, rows, e.cx - e.hw, e.cy - e.hh, e.cx + e.hw, e.cy + e.hh, col, 1.f,
-               [&e](float x, float y) { return eye_sdf(e, x, y); });
+      if (e.hw > 0)
+        draw_sdf(buf, y0, rows, e.cx - e.hw, e.cy - e.hh, e.cx + e.hw, e.cy + e.hh, col, 1.f,
+                 [&e](float x, float y) { return eye_sdf(e, x, y); });
       const BrowShape &b = brows[i];
       if (b.alpha > 0.01f)
         draw_sdf(buf, y0, rows, fminf(b.ax, b.bx) - b.th, fminf(b.ay, b.by) - b.th,
                  fmaxf(b.ax, b.bx) + b.th, fmaxf(b.ay, b.by) + b.th, col, b.alpha,
                  [&b](float x, float y) { return brow_sdf(b, x, y); });
     }
+    draw_effects(buf, y0, rows);
+    draw_alvo(buf, y0, rows, fx_text_col, fx_text_alpha);
     if (net_ui > 0.01f) draw_net(buf, y0, rows);
+    if (fx_glitch) glitch_strip(buf, y0, rows);
     board_draw(board, 0, y0, N, y0 + rows, buf);
   }
 }
 
 // ---------------------------------------------------------------- comandos
-// Mesmo vocabulário para serial e rede: nome do estado, 1..5 ou "auto".
+// Mesmo vocabulário para serial e rede: nome do estado, 1..8, nome de evento de
+// monitoração (monitoring.target.down...) ou "auto". alvo_arg: nome do alvo (opcional).
 // Devolve a mensagem de resultado; ok=false se o comando não existe.
-static String run_command(String cmd, bool &ok) {
+static String run_command(String cmd, bool &ok, String alvo_arg = "") {
   cmd.trim();
+  int sp = cmd.indexOf(' ');  // serial: "fora_do_ar api.exemplo.com"
+  if (sp > 0 && alvo_arg.isEmpty()) { alvo_arg = cmd.substring(sp + 1); alvo_arg.trim(); cmd = cmd.substring(0, sp); }
   cmd.toLowerCase();
   ok = true;
+  for (const auto &a : EVENT_ALIASES)
+    if (cmd == a.event) {
+      set_state(a.state, alvo_arg.c_str());
+      return STATE_NAMES[state];
+    }
   if (cmd == "auto") {
     auto_cycle = !auto_cycle;
     last_change = millis();
     return String("troca automatica ") + (auto_cycle ? "ligada" : "desligada");
   }
   if (cmd.length() == 1 && cmd[0] >= '1' && cmd[0] < '1' + NSTATES) {
-    set_state((State)(cmd[0] - '1'));
+    set_state((State)(cmd[0] - '1'), alvo_arg.c_str());
     return STATE_NAMES[state];
   }
   for (int i = 0; i < NSTATES; i++)
     if (cmd == STATE_NAMES[i]) {
-      set_state((State)i);
+      set_state((State)i, alvo_arg.c_str());
       return STATE_NAMES[i];
     }
   ok = false;
@@ -630,13 +862,14 @@ static void handle_serial() {
 }
 
 // ponte para rede.cpp
-static bool net_set_state(const String &name, String &msg) {
+static bool net_set_state(const String &name, const String &alvo_arg, String &msg) {
   bool ok;
-  msg = run_command(name, ok);
+  msg = run_command(name, ok, alvo_arg);
   if (ok) auto_cycle = false;  // a partir do primeiro comando, quem manda é o agente
   return ok;
 }
 static const char *net_get_state() { return STATE_NAMES[state]; }
+static const char *net_get_alvo() { return alvo; }
 
 void setup() {
   Serial.begin(115200);
@@ -652,11 +885,13 @@ void setup() {
   board_lcd_init(board, on_done, N * STRIP * 2);
   Serial.printf("Tela: %s | Touch: %s\n", board.is_sh8601 ? "SH8601" : "CO5300",
                 board_touch_init() ? "OK" : "nao respondeu");
-  Serial.println("Comandos: ocioso | aguardando | processando | feliz | confuso | 1..5 | auto");
+  Serial.println("Comandos: ocioso | aguardando | processando | feliz | confuso | fora_do_ar | erro |"
+                 " recuperado | 1..8 | auto  (opcional: nome do alvo depois do estado)");
 
   // com Wi-Fi configurado a troca automática começa desligada: o agente comanda
   auto_cycle = !rede_begin(net_set_state, net_get_state, STATE_NAMES, NSTATES);
   rede_set_image_handler(show_image);
+  rede_set_alvo_getter(net_get_alvo);
 
   cur = target_for(IDLE);
   set_state(IDLE);
@@ -676,7 +911,7 @@ void loop() {
   bool touching = board_read_touch(&tx, &ty);
   if (touching && !was_touching) {
     if (img_active) img_active = false;  // toque tira a imagem
-    else set_state((State)((state + 1) % NSTATES));
+    else set_state((State)((state + 1) % NSTATES));  // passa também pelos de monitoração
   }
   was_touching = touching;
 
