@@ -1,0 +1,627 @@
+// Olhos de robô: protótipo das animações de estado de um agente de IA.
+//
+// Estados: ocioso, aguardando, processando, feliz, confuso.
+// - Rede (se wifi_secrets.h existir): http://olhos.local, ver rede.cpp
+// - Sem Wi-Fi configurado: passa sozinho pelos estados a cada 7 s
+// - Toque na tela: pula para o próximo estado
+// - Serial (115200): nome do estado ou 1..5 e Enter; "auto" liga/desliga a
+//   troca automática
+//
+// Desenho: a tela é renderizada em faixas de STRIP linhas em buffers na RAM
+// interna (2 buffers: enquanto um vai por DMA, o outro é desenhado). As formas
+// são funções de distância (SDF), o que dá bordas suavizadas de graça.
+
+#include <Arduino.h>
+#include <math.h>
+#include "board.h"
+#include "rede.h"
+
+#define ROTATION 0  // 0, 90, 180 ou 270: gire se o rosto ficar de lado
+#define STRIP 24    // linhas por faixa (par)
+#define N LCD_W
+#define AUTO_MS 7000
+
+static Board board;
+static SemaphoreHandle_t free_bufs;
+static uint16_t *bufs[2];
+
+static bool IRAM_ATTR on_done(esp_lcd_panel_io_handle_t, esp_lcd_panel_io_event_data_t *, void *) {
+  BaseType_t w = pdFALSE;
+  xSemaphoreGiveFromISR(free_bufs, &w);
+  return w == pdTRUE;
+}
+
+// ---------------------------------------------------------------- coordenadas
+// "lógico" = espaço onde o rosto é desenhado; "tela" = pixels do painel
+static inline void screen_to_logical(int sx, int sy, int &lx, int &ly) {
+#if ROTATION == 90
+  lx = sy; ly = N - 1 - sx;
+#elif ROTATION == 180
+  lx = N - 1 - sx; ly = N - 1 - sy;
+#elif ROTATION == 270
+  lx = N - 1 - sy; ly = sx;
+#else
+  lx = sx; ly = sy;
+#endif
+}
+static inline void logical_to_screen(int lx, int ly, int &sx, int &sy) {
+#if ROTATION == 90
+  sx = N - 1 - ly; sy = lx;
+#elif ROTATION == 180
+  sx = N - 1 - lx; sy = N - 1 - ly;
+#elif ROTATION == 270
+  sx = ly; sy = N - 1 - lx;
+#else
+  sx = lx; sy = ly;
+#endif
+}
+
+// pixel RGB565 com bytes trocados; combina pelo máximo de cada canal
+static inline void blend_max(uint16_t *p, float r, float g, float b) {
+  uint16_t e = __builtin_bswap16(*p);
+  int er = e >> 11, eg = (e >> 5) & 63, eb = e & 31;
+  int nr = (int)(r * (31.f / 255.f) + 0.5f);
+  int ng = (int)(g * (63.f / 255.f) + 0.5f);
+  int nb = (int)(b * (31.f / 255.f) + 0.5f);
+  nr = max(nr, er); ng = max(ng, eg); nb = max(nb, eb);
+  *p = __builtin_bswap16((uint16_t)((min(nr, 31) << 11) | (min(ng, 63) << 5) | min(nb, 31)));
+}
+
+// ---------------------------------------------------------------- formas
+struct Color { float r, g, b; };
+
+struct EyeShape {
+  float cx, cy, hw, hh, r;
+  bool lid; float lid_y, slope, lid_norm;   // pálpebra superior (corte por reta)
+  bool carve; float carve_cy, carve_r;      // olho "feliz": círculo recorta embaixo
+};
+
+struct BrowShape { float ax, ay, bx, by, th, alpha; };
+
+static inline float eye_sdf(const EyeShape &e, float px, float py) {
+  float qx = fabsf(px - e.cx) - e.hw + e.r, qy = fabsf(py - e.cy) - e.hh + e.r;
+  float d;
+  if (qx > 0.f || qy > 0.f) {  // perto de um canto: precisa da raiz
+    float ox = fmaxf(qx, 0.f), oy = fmaxf(qy, 0.f);
+    d = sqrtf(ox * ox + oy * oy) - e.r;
+  } else {
+    d = fmaxf(qx, qy) - e.r;
+  }
+  if (e.lid) d = fmaxf(d, (e.lid_y + (px - e.cx) * e.slope - py) * e.lid_norm);
+  if (e.carve) {
+    float dx = px - e.cx, dy = py - e.carve_cy;
+    d = fmaxf(d, e.carve_r - sqrtf(dx * dx + dy * dy));
+  }
+  return d;
+}
+
+static inline float brow_sdf(const BrowShape &b, float px, float py) {
+  float pax = px - b.ax, pay = py - b.ay, bax = b.bx - b.ax, bay = b.by - b.ay;
+  float h = constrain((pax * bax + pay * bay) / (bax * bax + bay * bay), 0.f, 1.f);
+  float dx = pax - bax * h, dy = pay - bay * h;
+  return sqrtf(dx * dx + dy * dy) - b.th;
+}
+
+// desenha uma forma (sdf em coordenadas lógicas) limitada ao retângulo lógico
+// [lx0,lx1]x[ly0,ly1], apenas nas linhas da faixa atual
+template <typename F>
+static void draw_sdf(uint16_t *buf, int y0, int rows, float lx0, float ly0, float lx1, float ly1,
+                     Color c, float alpha, F sdf) {
+  int ax, ay, bx, by;
+  logical_to_screen((int)floorf(lx0) - 1, (int)floorf(ly0) - 1, ax, ay);
+  logical_to_screen((int)ceilf(lx1) + 1, (int)ceilf(ly1) + 1, bx, by);
+  int sx0 = max(min(ax, bx), 0), sx1 = min(max(ax, bx), N - 1);
+  int sy0 = max(min(ay, by), y0), sy1 = min(max(ay, by), y0 + rows - 1);
+  // pixel totalmente coberto e opaco: escreve direto (as formas quase não se sobrepõem)
+  uint16_t solid = __builtin_bswap16((uint16_t)((((int)c.r >> 3) << 11) | (((int)c.g >> 2) << 5) | ((int)c.b >> 3)));
+  bool opaque = alpha >= 0.999f;
+  // A distância d diz quantos pixels dá para andar sem cruzar a borda: longe
+  // dela pula o vazio ou pinta o miolo em bloco, e só calcula perto da borda.
+  for (int sy = sy0; sy <= sy1; sy++) {
+    uint16_t *row = buf + (sy - y0) * N;
+    for (int sx = sx0; sx <= sx1;) {
+      int lx, ly;
+      screen_to_logical(sx, sy, lx, ly);
+      float d = sdf(lx + 0.5f, ly + 0.5f);
+      float cov = 0.5f - d;
+      if (cov <= 0.f) {  // fora: próximos (d - 0.5) pixels também estão fora
+        sx += max((int)(d - 0.5f), 1);
+        continue;
+      }
+      if (cov >= 1.f && opaque) {  // dentro: próximos (-d - 0.5) pixels também
+        int end = min(sx + max((int)(-d - 0.5f), 1), sx1 + 1);
+        while (sx < end) row[sx++] = solid;
+        continue;
+      }
+      cov = fminf(cov, 1.f) * alpha;
+      blend_max(row + sx, c.r * cov, c.g * cov, c.b * cov);
+      sx++;
+    }
+  }
+}
+
+// Anel na borda redonda: cabeça brilhante girando com cauda que desvanece.
+// Os pixels do anel (posição, ângulo, cobertura) são calculados uma vez no boot;
+// a cada quadro só se compara o ângulo de cada pixel com o da cabeça.
+static const float RING_R = 214.f, RING_T = 5.f, RING_TAIL = 2.4f;  // raio, meia espessura, cauda (rad)
+static uint16_t *ring_x, *ring_ang;  // ângulo em 0..65535 = 0..2π
+static uint8_t *ring_cov;
+static int ring_row[N + 1];          // pixels da linha y: [ring_row[y], ring_row[y+1])
+
+static void ring_init() {
+  const float cx = N / 2.f, cy = N / 2.f;
+  for (int pass = 0; pass < 2; pass++) {
+    int n = 0;
+    for (int y = 0; y < N; y++) {
+      ring_row[y] = n;
+      for (int x = 0; x < N; x++) {
+        float dx = x + 0.5f - cx, dy = y + 0.5f - cy;
+        float cov = RING_T + 0.5f - fabsf(sqrtf(dx * dx + dy * dy) - RING_R);
+        if (cov <= 0.f) continue;
+        if (pass == 1) {
+          ring_x[n] = x;
+          ring_ang[n] = (uint16_t)((atan2f(dy, dx) + PI) * (65536.f / (2.f * PI)));
+          ring_cov[n] = (uint8_t)(fminf(cov, 1.f) * 255.f);
+        }
+        n++;
+      }
+    }
+    ring_row[N] = n;
+    if (pass == 0) {
+      ring_x = (uint16_t *)heap_caps_malloc(n * 2, MALLOC_CAP_INTERNAL);
+      ring_ang = (uint16_t *)heap_caps_malloc(n * 2, MALLOC_CAP_INTERNAL);
+      ring_cov = (uint8_t *)heap_caps_malloc(n, MALLOC_CAP_INTERNAL);
+      assert(ring_x && ring_ang && ring_cov);
+    }
+  }
+}
+
+static void draw_ring(uint16_t *buf, int y0, int rows, float head, float alpha, Color c) {
+  uint16_t head16 = (uint16_t)((head + PI) * (65536.f / (2.f * PI)));
+  const float tail16 = RING_TAIL * (65536.f / (2.f * PI));
+  for (int sy = y0; sy < y0 + rows; sy++) {
+    uint16_t *row = buf + (sy - y0) * N;
+    for (int i = ring_row[sy]; i < ring_row[sy + 1]; i++) {
+      uint16_t diff = head16 - ring_ang[i];  // a volta de 2π sai de graça no uint16
+      float a = diff < tail16 ? 1.f - diff / tail16 : 0.f;
+      a = 0.10f + 0.90f * a * a;  // trilho fraco + cauda
+      float cov = ring_cov[i] * (1.f / 255.f) * a * alpha;
+      blend_max(row + ring_x[i], c.r * cov, c.g * cov, c.b * cov);
+    }
+  }
+}
+
+// ---------------------------------------------------------------- texto
+// Fonte 5x7 clássica (ASCII 32..126): 5 colunas, bit 0 = linha de cima.
+static const uint8_t FONT[95][5] = {
+  {0x00,0x00,0x00,0x00,0x00},{0x00,0x00,0x5F,0x00,0x00},{0x00,0x07,0x00,0x07,0x00},{0x14,0x7F,0x14,0x7F,0x14},
+  {0x24,0x2A,0x7F,0x2A,0x12},{0x23,0x13,0x08,0x64,0x62},{0x36,0x49,0x55,0x22,0x50},{0x00,0x05,0x03,0x00,0x00},
+  {0x00,0x1C,0x22,0x41,0x00},{0x00,0x41,0x22,0x1C,0x00},{0x08,0x2A,0x1C,0x2A,0x08},{0x08,0x08,0x3E,0x08,0x08},
+  {0x00,0x50,0x30,0x00,0x00},{0x08,0x08,0x08,0x08,0x08},{0x00,0x60,0x60,0x00,0x00},{0x20,0x10,0x08,0x04,0x02},
+  {0x3E,0x51,0x49,0x45,0x3E},{0x00,0x42,0x7F,0x40,0x00},{0x42,0x61,0x51,0x49,0x46},{0x21,0x41,0x45,0x4B,0x31},
+  {0x18,0x14,0x12,0x7F,0x10},{0x27,0x45,0x45,0x45,0x39},{0x3C,0x4A,0x49,0x49,0x30},{0x01,0x71,0x09,0x05,0x03},
+  {0x36,0x49,0x49,0x49,0x36},{0x06,0x49,0x49,0x29,0x1E},{0x00,0x36,0x36,0x00,0x00},{0x00,0x56,0x36,0x00,0x00},
+  {0x08,0x14,0x22,0x41,0x00},{0x14,0x14,0x14,0x14,0x14},{0x00,0x41,0x22,0x14,0x08},{0x02,0x01,0x51,0x09,0x06},
+  {0x32,0x49,0x79,0x41,0x3E},{0x7E,0x11,0x11,0x11,0x7E},{0x7F,0x49,0x49,0x49,0x36},{0x3E,0x41,0x41,0x41,0x22},
+  {0x7F,0x41,0x41,0x22,0x1C},{0x7F,0x49,0x49,0x49,0x41},{0x7F,0x09,0x09,0x01,0x01},{0x3E,0x41,0x41,0x51,0x32},
+  {0x7F,0x08,0x08,0x08,0x7F},{0x00,0x41,0x7F,0x41,0x00},{0x20,0x40,0x41,0x3F,0x01},{0x7F,0x08,0x14,0x22,0x41},
+  {0x7F,0x40,0x40,0x40,0x40},{0x7F,0x02,0x04,0x02,0x7F},{0x7F,0x04,0x08,0x10,0x7F},{0x3E,0x41,0x41,0x41,0x3E},
+  {0x7F,0x09,0x09,0x09,0x06},{0x3E,0x41,0x51,0x21,0x5E},{0x7F,0x09,0x19,0x29,0x46},{0x46,0x49,0x49,0x49,0x31},
+  {0x01,0x01,0x7F,0x01,0x01},{0x3F,0x40,0x40,0x40,0x3F},{0x1F,0x20,0x40,0x20,0x1F},{0x7F,0x20,0x18,0x20,0x7F},
+  {0x63,0x14,0x08,0x14,0x63},{0x03,0x04,0x78,0x04,0x03},{0x61,0x51,0x49,0x45,0x43},{0x00,0x7F,0x41,0x41,0x00},
+  {0x02,0x04,0x08,0x10,0x20},{0x00,0x41,0x41,0x7F,0x00},{0x04,0x02,0x01,0x02,0x04},{0x40,0x40,0x40,0x40,0x40},
+  {0x00,0x01,0x02,0x04,0x00},{0x20,0x54,0x54,0x54,0x78},{0x7F,0x48,0x44,0x44,0x38},{0x38,0x44,0x44,0x44,0x20},
+  {0x38,0x44,0x44,0x48,0x7F},{0x38,0x54,0x54,0x54,0x18},{0x08,0x7E,0x09,0x01,0x02},{0x08,0x14,0x54,0x54,0x3C},
+  {0x7F,0x08,0x04,0x04,0x78},{0x00,0x44,0x7D,0x40,0x00},{0x20,0x40,0x44,0x3D,0x00},{0x00,0x7F,0x10,0x28,0x44},
+  {0x00,0x41,0x7F,0x40,0x00},{0x7C,0x04,0x18,0x04,0x78},{0x7C,0x08,0x04,0x04,0x78},{0x38,0x44,0x44,0x44,0x38},
+  {0x7C,0x14,0x14,0x14,0x08},{0x08,0x14,0x14,0x18,0x7C},{0x7C,0x08,0x04,0x04,0x08},{0x48,0x54,0x54,0x54,0x20},
+  {0x04,0x3F,0x44,0x40,0x20},{0x3C,0x40,0x40,0x20,0x7C},{0x1C,0x20,0x40,0x20,0x1C},{0x3C,0x40,0x30,0x40,0x3C},
+  {0x44,0x28,0x10,0x28,0x44},{0x0C,0x50,0x50,0x50,0x3C},{0x44,0x64,0x54,0x4C,0x44},{0x00,0x08,0x36,0x41,0x00},
+  {0x00,0x00,0x7F,0x00,0x00},{0x00,0x41,0x36,0x08,0x00},{0x10,0x08,0x08,0x10,0x08},
+};
+
+// uma linha de texto centrada em cx, topo em top, pixels da fonte ampliados S vezes;
+// corta o que passar de maxw pixels
+static void draw_text(uint16_t *buf, int y0, int rows, const char *s, float cx, float top, int S,
+                      float maxw, Color c, float alpha) {
+  const int cw = 6 * S;
+  int n = min((int)strlen(s), (int)(maxw / cw));
+  if (n <= 0) return;
+  float x0 = roundf(cx - (n * cw - S) / 2.f);
+  draw_sdf(buf, y0, rows, x0, top, x0 + n * cw, top + 7 * S, c, alpha, [&](float x, float y) {
+    int px = (int)floorf(x - x0), py = (int)floorf(y - top);
+    if (px < 0 || py < 0 || px >= n * cw || py >= 7 * S) return 2.f;
+    int col = (px % cw) / S;
+    if (col >= 5) return 1.f;
+    uint8_t ch = (uint8_t)s[px / cw];
+    if (ch < 32 || ch > 126) ch = '?';
+    return (FONT[ch - 32][col] >> (py / S)) & 1 ? -1.f : 1.f;
+  });
+}
+
+// ícone de Wi-Fi: ponto + 3 arcos de 90° abertos para cima, cada um com sua opacidade
+static void draw_wifi(uint16_t *buf, int y0, int rows, float px, float py, float sc, const float a[4],
+                      Color c) {
+  float rd = 6.f * sc;
+  if (a[0] > 0.01f)
+    draw_sdf(buf, y0, rows, px - rd, py - rd, px + rd, py + rd, c, a[0], [&](float x, float y) {
+      float dx = x - px, dy = y - py;
+      return sqrtf(dx * dx + dy * dy) - rd;
+    });
+  for (int k = 0; k < 3; k++) {
+    if (a[k + 1] < 0.01f) continue;
+    float R = (18.f + 13.f * k) * sc, t = 3.6f * sc;
+    draw_sdf(buf, y0, rows, px - R - t, py - R - t, px + R + t, py + 2, c, a[k + 1], [&](float x, float y) {
+      float dx = x - px, dy = y - py;
+      float ring = fabsf(sqrtf(dx * dx + dy * dy) - R) - t;
+      float wedge = (fabsf(dx) + dy) * 0.7071f;  // < 0 dentro do cone de 90° para cima
+      return fmaxf(ring, wedge);
+    });
+  }
+}
+
+// ---------------------------------------------------------------- estados
+enum State { IDLE, WAITING, THINKING, HAPPY, CONFUSED, NSTATES };
+static const char *STATE_NAMES[NSTATES] = {"ocioso", "aguardando", "processando", "feliz", "confuso"};
+
+// tudo float para poder interpolar campo a campo
+struct Face {
+  float w, h, r;             // tamanho do olho
+  float lid, slant;          // pálpebra (0..1 da altura) e inclinação (rad, + = canto interno desce)
+  float happy;               // 0..1 olho em arco
+  float brow;                // opacidade das sobrancelhas
+  float liftL, liftR;        // altura extra das sobrancelhas
+  float angL, angR;          // inclinação (rad, + = ponta interna sobe)
+  float scaleL, scaleR;      // escala de cada olho
+  float tilt;                // inclinação da cabeça (px de desnível entre olhos)
+  float cr, cg, cb;          // cor
+  float ring;                // opacidade do anel de processamento
+};
+static_assert(sizeof(Face) % sizeof(float) == 0, "Face deve conter só floats");
+
+static Face target_for(State s) {
+  Face f = {110, 150, 38, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 190, 255, 0};
+  switch (s) {
+    case IDLE: break;
+    case WAITING:  // sobrancelhas erguidas, olhos maiores, cabeça inclinada
+      f.w = 118; f.h = 168; f.r = 42;
+      f.brow = 1; f.liftL = f.liftR = 22; f.angL = f.angR = 0.12f;
+      f.tilt = 10; f.cr = 40; f.cg = 225; f.cb = 255;
+      break;
+    case THINKING:  // semicerrados, concentrados, anel girando
+      f.w = 112; f.lid = 0.38f; f.slant = 0.15f;
+      f.brow = 1; f.liftL = f.liftR = 2; f.angL = f.angR = -0.15f;
+      f.cr = 110; f.cg = 120; f.cb = 255; f.ring = 1;
+      break;
+    case HAPPY:  // olhos em arco
+      f.w = 118; f.r = 50; f.happy = 1;
+      f.cr = 70; f.cg = 255; f.cb = 150;
+      break;
+    case CONFUSED:  // olhos desiguais, uma sobrancelha sobe e outra desce
+      f.scaleL = 1.15f; f.scaleR = 0.82f;
+      f.brow = 1; f.liftL = 24; f.liftR = 0; f.angL = 0.25f; f.angR = -0.25f;
+      f.tilt = -6; f.cr = 255; f.cg = 150; f.cb = 60;
+      break;
+    default: break;
+  }
+  return f;
+}
+
+static State state = IDLE;
+static float state_t = 0;
+static Face cur;
+static float look_x = 0, look_y = 0, look_tx = 0, look_ty = 0, next_look = 1;
+static float blink_in = 3, blink_ph = -1;
+static bool double_blink = false;
+static float ring_head = 0;
+static bool auto_cycle = true;
+static uint32_t last_change = 0;
+static uint32_t state_serial = 0;  // conta trocas de estado (para saber se alguém mexeu)
+
+// painel de rede: ícone de Wi-Fi no alto e log embaixo dos olhos
+static RedeStatus net_st = REDE_DESLIGADA;
+static float net_t = 0;       // segundos desde a última mudança de status
+static float net_ui = 0;      // opacidade do painel
+static bool celebrating = false;
+static State before_celebrate = IDLE;
+static uint32_t celebrate_serial = 0;
+
+static void set_state(State s) {
+  state_serial++;
+  state = s;
+  state_t = 0;
+  last_change = millis();
+  Serial.printf("estado: %s\n", STATE_NAMES[s]);
+}
+
+static float frand(float a, float b) { return a + (b - a) * (esp_random() / 4294967295.f); }
+
+static void update(float dt) {
+  state_t += dt;
+
+  Face tgt = target_for(state);
+  float k = 1.f - expf(-dt * 9.f);
+  float *c = (float *)&cur, *t = (float *)&tgt;
+  for (size_t i = 0; i < sizeof(Face) / sizeof(float); i++) c[i] += (t[i] - c[i]) * k;
+
+  switch (state) {
+    case IDLE:  // olhar passeando
+      if (net_st == REDE_CONECTANDO || net_st == REDE_CAIU) {  // procurando a rede
+        look_tx = sinf(state_t * 1.4f) * 46.f; look_ty = -10;
+        break;
+      }
+      next_look -= dt;
+      if (next_look <= 0) {
+        look_tx = frand(-40, 40); look_ty = frand(-22, 22);
+        next_look = frand(1.2f, 3.0f);
+      }
+      break;
+    case WAITING: look_tx = 0; look_ty = 4; break;  // olhando para você
+    case THINKING: {                                  // olha para cima, alternando o lado
+      bool a = fmodf(state_t, 4.4f) < 2.2f;
+      look_tx = a ? 34 : -30; look_ty = -30;
+    } break;
+    case HAPPY: look_tx = 0; look_ty = 0; break;
+    case CONFUSED: look_tx = -12; look_ty = -6; break;
+    default: break;
+  }
+  float kl = 1.f - expf(-dt * 12.f);  // movimento rápido, tipo sacada
+  look_x += (look_tx - look_x) * kl;
+  look_y += (look_ty - look_y) * kl;
+
+  // piscar (fora do estado feliz)
+  if (blink_ph < 0 && state != HAPPY) {
+    blink_in -= dt;
+    if (blink_in <= 0) {
+      blink_ph = 0;
+      double_blink = frand(0, 1) < 0.2f;
+      blink_in = frand(2.5f, 6.0f);
+    }
+  }
+  if (blink_ph >= 0) {
+    blink_ph += dt / 0.16f;
+    if (blink_ph >= 1) {
+      blink_ph = -1;
+      if (double_blink) { double_blink = false; blink_in = 0.12f; }
+    }
+  }
+
+  ring_head = fmodf(ring_head + dt * 4.5f, 2.f * PI);
+}
+
+// ---------------------------------------------------------------- render
+static EyeShape eyes[2];
+static BrowShape brows[2];
+
+static void build_shapes() {
+  float blink = blink_ph >= 0 ? sinf(PI * blink_ph) : 0.f;
+  float x_off = 0, y_off = 0, brow_pop = 0;
+  if (state == HAPPY) y_off = -fabsf(sinf(state_t * 5.5f)) * 12.f;  // quicando
+  if (state == WAITING) {  // a cada 2,8 s as sobrancelhas dão um pulinho
+    float p = fmodf(state_t, 2.8f);
+    if (p < 0.45f) { float e = sinf(PI * p / 0.45f); brow_pop = 16.f * e; y_off = -6.f * e; }
+  }
+  if (state == CONFUSED) {  // tremida ao entrar e a cada 3,2 s
+    float p = fmodf(state_t, 3.2f);
+    x_off = sinf(p * 38.f) * 11.f * expf(-p * 5.f);
+  }
+
+  for (int i = 0; i < 2; i++) {
+    float sgn = i == 0 ? -1.f : 1.f;  // 0 = esquerdo, 1 = direito
+    float scale = i == 0 ? cur.scaleL : cur.scaleR;
+    EyeShape &e = eyes[i];
+    e.cx = N / 2.f + sgn * 95.f + look_x + x_off;
+    e.cy = N / 2.f + look_y + y_off + sgn * cur.tilt;
+    e.hw = cur.w * 0.5f * scale;
+    float hh_full = cur.h * 0.5f * scale;
+    e.hh = fmaxf(hh_full * (1.f - 0.92f * blink), 3.f);
+    e.r = fminf(cur.r * scale, fminf(e.hw, e.hh));
+
+    e.lid = cur.lid > 0.01f;
+    e.slope = -sgn * tanf(cur.slant);
+    e.lid_y = e.cy - e.hh + cur.lid * 2.f * e.hh;
+    e.lid_norm = 1.f / sqrtf(1.f + e.slope * e.slope);
+
+    e.carve = cur.happy > 0.01f;
+    e.carve_r = e.hw * 1.5f;
+    e.carve_cy = e.cy + e.hh + e.carve_r - cur.happy * e.hh * 1.25f;
+
+    BrowShape &b = brows[i];
+    float lift = (i == 0 ? cur.liftL : cur.liftR) + brow_pop;
+    float ang = i == 0 ? cur.angL : cur.angR;
+    float by = e.cy - hh_full - 26.f - lift;
+    float half = e.hw * 0.85f;
+    float inner_x = e.cx - sgn * half, outer_x = e.cx + sgn * half;
+    b.ax = inner_x; b.ay = by - sinf(ang) * half;
+    b.bx = outer_x; b.by = by + sinf(ang) * half;
+    b.th = 7.f;
+    b.alpha = cur.brow;
+  }
+}
+
+// ---------------------------------------------------------------- painel de rede
+static void update_net(float dt) {
+  RedeStatus ns = rede_status();
+  if (ns != net_st) {
+    if (ns == REDE_CONECTADA) {  // comemora: olhos felizes por 2,5 s
+      before_celebrate = state == HAPPY ? IDLE : state;
+      set_state(HAPPY);
+      celebrating = true;
+      celebrate_serial = state_serial;
+    }
+    net_st = ns;
+    net_t = 0;
+  }
+  net_t += dt;
+  if (celebrating && net_t > 2.5f) {
+    celebrating = false;
+    if (state_serial == celebrate_serial) set_state(before_celebrate);  // ninguém mandou outro estado
+  }
+  bool show = ns == REDE_CONECTANDO || ns == REDE_CAIU || (ns == REDE_CONECTADA && net_t < 7.f);
+  net_ui += ((show ? 1.f : 0.f) - net_ui) * (1.f - expf(-dt * 5.f));
+}
+
+static void draw_net(uint16_t *buf, int y0, int rows) {
+  // ícone
+  float a[4] = {1, 0.15f, 0.15f, 0.15f};
+  float sc = 1.f;
+  Color c;
+  if (net_st == REDE_CONECTADA) {  // arcos acendem de dentro para fora e o ícone dá um pulo
+    c = {70, 255, 150};
+    for (int k = 0; k < 3; k++) a[k + 1] = 0.15f + 0.85f * constrain((net_t - 0.12f * k) / 0.12f, 0.f, 1.f);
+    if (net_t < 0.7f) sc = 1.f + 0.25f * sinf(PI * net_t / 0.7f);
+  } else if (net_st == REDE_CAIU) {  // laranja piscando devagar
+    c = {255, 150, 60};
+    float on = sinf(net_t * 3.f) > 0 ? 1.f : 0.25f;
+    for (int k = 0; k < 4; k++) a[k] = on;
+  } else {  // procurando: arcos acendem em sequência
+    c = {60, 200, 255};
+    int ph = (int)(net_t * 3.f) % 4;
+    for (int k = 0; k < 3; k++) if (ph > k) a[k + 1] = 1.f;
+  }
+  for (int k = 0; k < 4; k++) a[k] *= net_ui;
+  draw_wifi(buf, y0, rows, N / 2.f, 108.f, sc, a, c);
+
+  // log: últimas 3 linhas, a mais nova em destaque
+  const int S = 2, TOP = 342, LH = 20;
+  if (y0 + rows < TOP || y0 > TOP + 3 * LH) return;
+  const char *lines[3];
+  int n = rede_log_lines(lines, 3);
+  for (int i = 0; i < n; i++) {
+    float top = TOP + (3 - n + i) * LH;
+    float dy = top + 7 * S - N / 2.f;
+    float maxw = 2.f * sqrtf(fmaxf(222.f * 222.f - dy * dy, 0.f)) - 16.f;  // cabe no círculo
+    bool newest = i == n - 1;
+    Color tc = newest ? Color{225, 235, 245} : Color{110, 135, 160};
+    draw_text(buf, y0, rows, lines[i], N / 2.f, top, S, maxw, tc, net_ui);
+  }
+}
+
+static void render() {
+  build_shapes();
+  Color col = {cur.cr, cur.cg, cur.cb};
+  static int which = 0;
+  for (int y0 = 0; y0 < LCD_H; y0 += STRIP) {
+    int rows = min(STRIP, LCD_H - y0);
+    xSemaphoreTake(free_bufs, portMAX_DELAY);
+    uint16_t *buf = bufs[which];
+    which ^= 1;
+    memset(buf, 0, N * rows * 2);
+
+    if (cur.ring > 0.01f) draw_ring(buf, y0, rows, ring_head, cur.ring, col);
+    for (int i = 0; i < 2; i++) {
+      const EyeShape &e = eyes[i];
+      draw_sdf(buf, y0, rows, e.cx - e.hw, e.cy - e.hh, e.cx + e.hw, e.cy + e.hh, col, 1.f,
+               [&e](float x, float y) { return eye_sdf(e, x, y); });
+      const BrowShape &b = brows[i];
+      if (b.alpha > 0.01f)
+        draw_sdf(buf, y0, rows, fminf(b.ax, b.bx) - b.th, fminf(b.ay, b.by) - b.th,
+                 fmaxf(b.ax, b.bx) + b.th, fmaxf(b.ay, b.by) + b.th, col, b.alpha,
+                 [&b](float x, float y) { return brow_sdf(b, x, y); });
+    }
+    if (net_ui > 0.01f) draw_net(buf, y0, rows);
+    board_draw(board, 0, y0, N, y0 + rows, buf);
+  }
+}
+
+// ---------------------------------------------------------------- comandos
+// Mesmo vocabulário para serial e rede: nome do estado, 1..5 ou "auto".
+// Devolve a mensagem de resultado; ok=false se o comando não existe.
+static String run_command(String cmd, bool &ok) {
+  cmd.trim();
+  cmd.toLowerCase();
+  ok = true;
+  if (cmd == "auto") {
+    auto_cycle = !auto_cycle;
+    last_change = millis();
+    return String("troca automatica ") + (auto_cycle ? "ligada" : "desligada");
+  }
+  if (cmd.length() == 1 && cmd[0] >= '1' && cmd[0] < '1' + NSTATES) {
+    set_state((State)(cmd[0] - '1'));
+    return STATE_NAMES[state];
+  }
+  for (int i = 0; i < NSTATES; i++)
+    if (cmd == STATE_NAMES[i]) {
+      set_state((State)i);
+      return STATE_NAMES[i];
+    }
+  ok = false;
+  return "estado desconhecido: " + cmd;
+}
+
+static void handle_serial() {
+  static String line;
+  while (Serial.available()) {
+    char ch = Serial.read();
+    if (ch != '\n' && ch != '\r') { line += ch; continue; }
+    if (line.length()) {
+      bool ok;
+      String msg = run_command(line, ok);
+      if (!ok || msg.startsWith("troca")) Serial.println(msg);
+    }
+    line = "";
+  }
+}
+
+// ponte para rede.cpp
+static bool net_set_state(const String &name, String &msg) {
+  bool ok;
+  msg = run_command(name, ok);
+  if (ok) auto_cycle = false;  // a partir do primeiro comando, quem manda é o agente
+  return ok;
+}
+static const char *net_get_state() { return STATE_NAMES[state]; }
+
+void setup() {
+  Serial.begin(115200);
+  delay(1500);
+  Serial.println("\n=== olhos de robo ===");
+
+  free_bufs = xSemaphoreCreateCounting(2, 2);
+  for (auto &b : bufs) {
+    b = (uint16_t *)heap_caps_malloc(N * STRIP * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    assert(b);
+  }
+  ring_init();
+  board_lcd_init(board, on_done, N * STRIP * 2);
+  Serial.printf("Tela: %s | Touch: %s\n", board.is_sh8601 ? "SH8601" : "CO5300",
+                board_touch_init() ? "OK" : "nao respondeu");
+  Serial.println("Comandos: ocioso | aguardando | processando | feliz | confuso | 1..5 | auto");
+
+  // com Wi-Fi configurado a troca automática começa desligada: o agente comanda
+  auto_cycle = !rede_begin(net_set_state, net_get_state, STATE_NAMES, NSTATES);
+
+  cur = target_for(IDLE);
+  set_state(IDLE);
+}
+
+void loop() {
+  static uint32_t last_us = micros();
+  static bool was_touching = false;
+  static uint32_t fps_t0 = millis();
+  static int frames = 0;
+
+  uint32_t now = micros();
+  float dt = fminf((now - last_us) / 1e6f, 0.1f);
+  last_us = now;
+
+  uint16_t tx, ty;
+  bool touching = board_read_touch(&tx, &ty);
+  if (touching && !was_touching) set_state((State)((state + 1) % NSTATES));
+  was_touching = touching;
+
+  handle_serial();
+  rede_loop();
+  update_net(dt);
+  if (auto_cycle && millis() - last_change > AUTO_MS) set_state((State)((state + 1) % NSTATES));
+
+  update(dt);
+  render();
+
+  frames++;
+  if (millis() - fps_t0 >= 30000) {
+    Serial.printf("fps: %.1f\n", frames * 1000.f / (millis() - fps_t0));
+    frames = 0;
+    fps_t0 = millis();
+  }
+}

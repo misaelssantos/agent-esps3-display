@@ -1,0 +1,249 @@
+// API na rede local:
+//   GET  http://olhos.local/estado            -> {"estado":"ocioso","estados":[...]}
+//   POST http://olhos.local/estado            corpo {"estado":"processando"} (ou só: processando)
+//   GET  http://olhos.local/estado?set=feliz  atalho para testar no navegador
+// Descoberta: mDNS "olhos.local" e serviço DNS-SD _olhos._tcp (porta 80).
+#include "rede.h"
+#include <stdarg.h>
+
+#if __has_include("wifi_secrets.h")
+#include "wifi_secrets.h"
+#define HAS_WIFI 1
+#else
+#define HAS_WIFI 0
+#endif
+
+// ---------------------------------------------------------------- log
+// Guarda as últimas linhas para a tela e repete tudo na serial.
+#define LOG_N 4
+#define LOG_W 40
+static char log_buf[LOG_N][LOG_W];
+static int log_count = 0;
+static bool last_is_live = false;  // a última linha é o contador "aguardando Ns"
+
+static void net_log_v(bool live, const char *fmt, va_list ap) {
+  char tmp[LOG_W];
+  vsnprintf(tmp, sizeof tmp, fmt, ap);
+  if (!(live && last_is_live) || log_count == 0) {  // linha nova
+    if (log_count == LOG_N) {
+      memmove(log_buf[0], log_buf[1], (LOG_N - 1) * LOG_W);
+      log_count--;
+    }
+    log_count++;
+    if (!live) Serial.printf("Wi-Fi: %s\n", tmp);
+  }
+  strcpy(log_buf[log_count - 1], tmp);
+  last_is_live = live;
+}
+static void net_log(const char *fmt, ...) {
+  va_list ap; va_start(ap, fmt); net_log_v(false, fmt, ap); va_end(ap);
+}
+static void net_log_live(const char *fmt, ...) {
+  va_list ap; va_start(ap, fmt); net_log_v(true, fmt, ap); va_end(ap);
+}
+
+int rede_log_lines(const char **out, int max) {
+  int n = min(max, log_count);
+  for (int i = 0; i < n; i++) out[i] = log_buf[log_count - n + i];
+  return n;
+}
+
+static RedeStatus status = REDE_DESLIGADA;
+RedeStatus rede_status() { return status; }
+
+#if HAS_WIFI
+#include <ESPmDNS.h>
+#include <WebServer.h>
+#include <WiFi.h>
+
+#ifndef HOSTNAME
+#define HOSTNAME "olhos"
+#endif
+
+#define RETRY_MS 20000  // sem IP depois disso: recomeça a conexão
+
+static WebServer server(80);
+static SetStateFn set_state_fn;
+static GetStateFn get_state_fn;
+static const char *const *state_names;
+static int n_states;
+static bool services_up = false;
+
+// eventos do Wi-Fi chegam em outra tarefa: passam por uma fila até rede_loop()
+struct NetEv { arduino_event_id_t id; uint16_t reason; };
+static QueueHandle_t evq;
+static uint32_t attempt_ms = 0;
+static uint16_t last_reason = 0;
+
+static const char *reason_text(uint16_t r) {
+  switch (r) {
+    case 2: return "autenticacao expirou";
+    case 3: case 8: return "saiu da rede";
+    case 4: return "inativo";
+    case 15: case 204: return "handshake falhou (senha?)";
+    case 200: return "sinal perdido";
+    case 201: return "rede nao encontrada";
+    case 202: return "senha errada?";
+    case 203: return "associacao falhou";
+    case 205: return "conexao falhou";
+    default: return nullptr;
+  }
+}
+
+static String json_escape(const String &s) {
+  String out;
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '"' || c == '\\') { out += '\\'; out += c; }
+    else if ((uint8_t)c < 0x20) out += ' ';
+    else out += c;
+  }
+  return out;
+}
+
+static String state_json() {
+  String j = "{\"estado\":\"";
+  j += get_state_fn();
+  j += "\",\"estados\":[";
+  for (int i = 0; i < n_states; i++) {
+    if (i) j += ',';
+    j += '"'; j += state_names[i]; j += '"';
+  }
+  return j + "]}";
+}
+
+// aceita {"estado":"x"} ou o nome puro no corpo
+static String extract_state(const String &body) {
+  int k = body.indexOf("\"estado\"");
+  if (k < 0) return body;
+  int colon = body.indexOf(':', k);
+  int q1 = colon < 0 ? -1 : body.indexOf('"', colon + 1);
+  int q2 = q1 < 0 ? -1 : body.indexOf('"', q1 + 1);
+  return (q2 < 0) ? String() : body.substring(q1 + 1, q2);
+}
+
+static void apply(const String &name) {
+  String msg;
+  if (set_state_fn(name, msg)) {
+    server.send(200, "application/json", "{\"ok\":true," + state_json().substring(1));
+  } else {
+    server.send(400, "application/json", "{\"ok\":false,\"erro\":\"" + json_escape(msg) + "\"}");
+  }
+}
+
+static void handle_estado() {
+  if (server.method() == HTTP_POST) {
+    // envie JSON (Content-Type: application/json) ou texto puro (text/plain);
+    // corpo de formulário sem "=" é descartado pelo WebServer
+    apply(extract_state(server.hasArg("estado") ? server.arg("estado") : server.arg("plain")));
+  } else if (server.hasArg("set")) {
+    apply(server.arg("set"));
+  } else {
+    server.send(200, "application/json", state_json());
+  }
+}
+
+static void handle_root() {
+  String t = "olhos de robo\n\n"
+             "GET  /estado              estado atual\n"
+             "POST /estado              {\"estado\":\"<nome>\"}\n"
+             "GET  /estado?set=<nome>   atalho para o navegador\n\n"
+             "estados:";
+  for (int i = 0; i < n_states; i++) { t += ' '; t += state_names[i]; }
+  server.send(200, "text/plain; charset=utf-8", t + "\n");
+}
+
+bool rede_begin(SetStateFn set_fn, GetStateFn get_fn, const char *const *names, int n_names) {
+  set_state_fn = set_fn;
+  get_state_fn = get_fn;
+  state_names = names;
+  n_states = n_names;
+
+  evq = xQueueCreate(16, sizeof(NetEv));
+  WiFi.onEvent([](arduino_event_id_t id, arduino_event_info_t info) {
+    NetEv e = {id, 0};
+    if (id == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) e.reason = info.wifi_sta_disconnected.reason;
+    xQueueSend(evq, &e, 0);
+  });
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(HOSTNAME);
+  WiFi.setSleep(false);  // responde mais rápido aos comandos
+  WiFi.setAutoReconnect(true);
+  status = REDE_CONECTANDO;
+  net_log("conectando em %s", WIFI_SSID);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  attempt_ms = millis();
+  return true;
+}
+
+static void start_services() {
+  if (services_up) return;
+  if (MDNS.begin(HOSTNAME)) {
+    MDNS.addService("http", "tcp", 80);
+    MDNS.addService("olhos", "tcp", 80);
+  } else {
+    net_log("mDNS falhou");
+  }
+  server.on("/", handle_root);
+  server.on("/estado", handle_estado);
+  server.onNotFound([] { server.send(404, "text/plain", "nao encontrado\n"); });
+  server.begin();
+  services_up = true;
+}
+
+void rede_loop() {
+  NetEv e;
+  while (xQueueReceive(evq, &e, 0) == pdTRUE) {
+    switch (e.id) {
+      case ARDUINO_EVENT_WIFI_STA_CONNECTED:
+        net_log("associado, canal %d", WiFi.channel());
+        break;
+      case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+        status = REDE_CONECTADA;
+        last_reason = 0;
+        start_services();
+        net_log("IP %s  %d dBm", WiFi.localIP().toString().c_str(), (int)WiFi.RSSI());
+        net_log("http://%s.local", HOSTNAME);
+        Serial.printf("API: http://%s.local/estado  (ou http://%s/estado)\n", HOSTNAME,
+                      WiFi.localIP().toString().c_str());
+        break;
+      case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: {
+        if (status == REDE_CONECTADA) { status = REDE_CAIU; attempt_ms = millis(); }
+        if (e.reason == last_reason) break;  // não repete a mesma falha a cada tentativa
+        last_reason = e.reason;
+        const char *t = reason_text(e.reason);
+        if (t) net_log("%s", t);
+        else net_log("desconectado (motivo %u)", e.reason);
+      } break;
+      default: break;
+    }
+  }
+
+  if (status != REDE_CONECTADA) {
+    uint32_t el = millis() - attempt_ms;
+    static uint32_t last_sec = 0;
+    if (el / 1000 != last_sec) {
+      last_sec = el / 1000;
+      net_log_live("aguardando... %us", (unsigned)last_sec);
+    }
+    if (el > RETRY_MS) {
+      net_log("nova tentativa");
+      WiFi.disconnect();
+      WiFi.begin(WIFI_SSID, WIFI_PASS);
+      attempt_ms = millis();
+      last_reason = 0;
+    }
+  }
+  if (services_up) server.handleClient();
+}
+
+#else  // sem wifi_secrets.h
+
+bool rede_begin(SetStateFn, GetStateFn, const char *const *, int) {
+  Serial.println("Wi-Fi: desligado (crie src/olhos/wifi_secrets.h a partir do .example)");
+  return false;
+}
+void rede_loop() {}
+
+#endif

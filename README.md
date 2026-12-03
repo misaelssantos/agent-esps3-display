@@ -1,2 +1,236 @@
 # agent-esps3-display
-An ESP32 S3 Display firmware for agents do express actions / emotions / status
+
+Olhos de robô animados numa tela AMOLED redonda que mostram o estado de um agente de IA
+(ocioso, aguardando você, processando, feliz, confuso). O agente encontra a placa na rede
+local por mDNS e troca o estado com uma chamada HTTP.
+
+Inclui uma skill ([`skills/agent-display`](skills/agent-display/SKILL.md)) para que qualquer
+agente compatível com o formato Agent Skills (Claude Code, Hermes Agent etc.) reflita o próprio
+status na tela durante o trabalho.
+
+## Hardware
+
+- **Waveshare ESP32-S3-Touch-AMOLED-1.43**: tela redonda AMOLED 466x466 (QSPI), touch FT3168
+- ESP32-S3R8, 16 MB de flash, 8 MB de PSRAM
+- O controlador da tela (CO5300 ou SH8601, depende do lote) é detectado sozinho no boot
+- Cabo USB-C **de dados** (cabos só de carga não aparecem como porta serial)
+
+## Início rápido
+
+### 1. Conectar a placa
+
+Ligue por USB. Ela aparece como **USB Serial/JTAG** (VID `303A`, PID `1001`); no Windows vira uma
+porta `COMx`. Se não aparecer nada, troque o cabo.
+
+### 2. Configurar o Wi-Fi
+
+```bash
+cp src/olhos/wifi_secrets.example.h src/olhos/wifi_secrets.h
+```
+
+Edite `src/olhos/wifi_secrets.h` e preencha `WIFI_SSID` e `WIFI_PASS`. Use uma rede **2,4 GHz**
+(o ESP32-S3 não conecta em 5 GHz). Opcionalmente defina `HOSTNAME` para mudar o nome na rede
+(padrão `olhos` → `http://olhos.local`).
+
+`wifi_secrets.h` está no `.gitignore`. Sem esse arquivo o firmware compila normalmente, só que
+sem rede (modo demonstração, veja abaixo).
+
+### 3. Compilar e gravar
+
+Requer [PlatformIO](https://platformio.org/) (CLI ou extensão do VS Code). O `platformio.ini` usa a
+plataforma [pioarduino](https://github.com/pioarduino/platform-espressif32) (Arduino-ESP32 3.x).
+
+```bash
+pio run -e olhos -t upload
+pio device monitor -b 115200
+```
+
+Se o comando `pio` não estiver no PATH, use `python -m platformio run -e olhos -t upload`.
+
+> **`core_dir = C:/pio`**: o `platformio.ini` aponta a pasta do PlatformIO para um caminho curto
+> porque o framework tem arquivos que estouram o limite de 260 caracteres de caminho do Windows.
+> Em Linux/macOS (ou em outro PC Windows) remova essa linha ou ajuste para um caminho que exista.
+
+Ambientes:
+
+| Ambiente   | O que faz |
+|------------|-----------|
+| `olhos`    | Firmware principal (padrão) |
+| `teste_hw` | Teste de bancada: barras de cor, detecção do controlador, desenho com o dedo |
+
+### 4. Verificar
+
+No monitor serial, depois de conectar, aparece algo como:
+
+```
+Wi-Fi: IP 192.168.0.42  -55 dBm
+Wi-Fi: http://olhos.local
+API: http://olhos.local/estado  (ou http://192.168.0.42/estado)
+```
+
+Na tela: um ícone de Wi-Fi e um log de 3 linhas embaixo dos olhos. Ao conectar, o ícone fica
+verde, os olhos ficam felizes por ~2,5 s, o log mostra o IP e `http://olhos.local`, e o painel
+some depois de ~7 s. Se a conexão cair, o ícone fica laranja e o log mostra o motivo
+(ex.: "senha errada?", "rede nao encontrada").
+
+Teste pela rede:
+
+```bash
+curl http://olhos.local/estado
+```
+
+### Sem Wi-Fi (modo demonstração)
+
+Sem `wifi_secrets.h`, os olhos passam sozinhos pelos estados a cada 7 s. Com Wi-Fi configurado a
+troca automática começa desligada: quem manda é o agente.
+
+Em qualquer modo:
+
+- **Toque na tela**: pula para o próximo estado
+- **Serial (115200)**: digite o nome do estado, `1`..`5`, ou `auto` (liga/desliga a troca
+  automática) e Enter
+
+## API HTTP
+
+Servidor na porta 80, **sem autenticação**. O nome do estado é aceito também como `1`..`5`.
+
+| Método e rota | Corpo / parâmetro | Resposta |
+|---|---|---|
+| `GET /` | | Ajuda em texto puro |
+| `GET /estado` | | `{"estado":"ocioso","estados":["ocioso","aguardando","processando","feliz","confuso"]}` |
+| `POST /estado` | `{"estado":"processando"}` com `Content-Type: application/json` | 200 `{"ok":true,"estado":"processando","estados":[...]}` |
+| `GET /estado?set=feliz` | | Igual ao POST (atalho para o navegador) |
+
+Estado desconhecido → **400** `{"ok":false,"erro":"estado desconhecido: x"}`.
+
+Qualquer comando válido pela rede desliga a troca automática.
+
+Envie sempre JSON com `Content-Type: application/json`; é a forma confiável.
+
+### Exemplos (bash / curl)
+
+```bash
+curl http://olhos.local/estado
+curl -X POST http://olhos.local/estado -H 'Content-Type: application/json' -d '{"estado":"processando"}'
+curl 'http://olhos.local/estado?set=confuso'
+```
+
+### Exemplos (PowerShell)
+
+```powershell
+Invoke-RestMethod http://olhos.local/estado
+Invoke-RestMethod -Method Post -Uri http://olhos.local/estado -ContentType 'application/json' -Body '{"estado":"processando"}'
+Invoke-RestMethod 'http://olhos.local/estado?set=feliz'
+```
+
+## Descoberta na rede
+
+- **mDNS**: `olhos.local` (ou `<HOSTNAME>.local`)
+- **DNS-SD**: serviço `_olhos._tcp`, porta 80 (também anunciado como `_http._tcp`)
+
+  ```bash
+  avahi-browse -rt _olhos._tcp      # Linux
+  dns-sd -B _olhos._tcp             # macOS / Windows com Bonjour
+  ```
+
+- **Fallback**: se `.local` não resolver, use o IP mostrado na serial e na tela ao conectar
+  (ex.: `http://192.168.0.42/estado`). Vale reservar o IP no DHCP do roteador.
+
+## Estados
+
+| Estado | Visual | Significado | Quando o agente usa |
+|---|---|---|---|
+| `ocioso` | Olhos normais, piscando e olhando em volta | Parado | Sem tarefa, fim da sessão |
+| `aguardando` | Sobrancelhas erguidas, olhos maiores, cabeça inclinada | Esperando você | Fez uma pergunta, pede aprovação ou entrada |
+| `processando` | Olhos semicerrados + anel girando | Trabalhando | Começou uma tarefa, rodando ferramentas, pensando |
+| `feliz` | Olhos em arco, pulando | Deu certo | Tarefa concluída com sucesso |
+| `confuso` | Olhos desiguais, balançando | Problema | Erro, bloqueio, incerteza, testes falhando |
+
+## Para agentes de IA
+
+A skill em [`skills/agent-display/`](skills/agent-display/SKILL.md) ensina o agente a:
+
+1. verificar uma vez por sessão se a tela responde (timeout de ~5 s, porque resolver `.local`
+   pode levar alguns segundos) e guardar o IP resolvido;
+2. se não responder, ignorar a tela em silêncio (nunca atrapalha a tarefa);
+3. trocar o estado só nas transições (começou, perguntou, terminou, falhou), direto pelo IP,
+   com timeout de 2 s.
+
+Ela inclui `scripts/display.py` (só biblioteca padrão do Python) e `scripts/display.sh` (curl).
+A URL pode ser trocada com a variável de ambiente `AGENT_DISPLAY_URL` (padrão `http://olhos.local`).
+Os scripts guardam o IP em `<pasta temporária>/agent-display.ip` e resolvem o nome de novo se a
+chamada falhar. Com IP fixo, `AGENT_DISPLAY_URL=http://192.168.0.42` evita o mDNS de vez.
+
+### Instalar no Claude Code
+
+```bash
+git clone https://github.com/misaelssantos/agent-esps3-display.git
+# para todos os projetos:
+cp -r agent-esps3-display/skills/agent-display ~/.claude/skills/
+# ou só para um projeto:
+cp -r agent-esps3-display/skills/agent-display <projeto>/.claude/skills/
+```
+
+No Windows (PowerShell): `Copy-Item -Recurse agent-esps3-display\skills\agent-display $HOME\.claude\skills\`.
+Para receber atualizações com `git pull`, crie um link simbólico em vez de copiar
+(`ln -s "$PWD/agent-esps3-display/skills/agent-display" ~/.claude/skills/agent-display`).
+
+### Instalar no Hermes Agent
+
+O Hermes (Nous Research) também lê skills no formato Agent Skills (pastas com `SKILL.md`).
+Copie ou crie um link da pasta para o diretório de skills do Hermes, normalmente
+`~/.hermes/skills/`:
+
+```bash
+cp -r agent-esps3-display/skills/agent-display ~/.hermes/skills/
+```
+
+Confira na documentação do Hermes se o caminho mudou na sua versão.
+
+### Outros agentes
+
+Qualquer agente que consiga fazer uma requisição HTTP serve: basta seguir o `SKILL.md` ou chamar
+`python skills/agent-display/scripts/display.py processando`.
+
+## Estrutura do projeto
+
+```
+platformio.ini                  ambientes olhos e teste_hw
+src/olhos/main.cpp              animação, estados, touch, comandos pela serial
+src/olhos/rede.cpp, rede.h      Wi-Fi, mDNS/DNS-SD, servidor HTTP
+src/olhos/wifi_secrets.example.h  modelo das credenciais (copie para wifi_secrets.h)
+src/teste_hw/main.cpp           teste de bancada da tela e do touch
+lib/waveshare_amoled/           inicialização da placa e driver da tela (código de terceiros)
+skills/agent-display/           skill para agentes de IA (SKILL.md + scripts)
+```
+
+## Segurança
+
+- A API **não tem autenticação**: qualquer um na mesma rede pode trocar o estado. Use só em rede
+  local confiável e não exponha a porta 80 para a internet.
+- As credenciais do Wi-Fi ficam em `wifi_secrets.h` (fora do git) e são gravadas no firmware em
+  texto puro. Não compartilhe o binário compilado.
+- O `platformio.ini` fixa a plataforma pioarduino na versão `61.04.00` (Arduino-ESP32 4.0.0,
+  ESP-IDF 6.1.1) em vez do canal `stable`, que muda sem aviso. Para atualizar, leia as notas da
+  versão nova, troque o número na URL e confira o sha256 do zip baixado.
+
+## Problemas comuns
+
+| Sintoma | Causa provável / solução |
+|---|---|
+| Nenhuma porta serial aparece | Cabo só de carga: use um cabo USB de dados |
+| Upload não começa | Segure BOOT, aperte e solte RESET, solte BOOT e tente de novo |
+| Log mostra "rede nao encontrada" | Rede 5 GHz ou SSID errado: o ESP32-S3 só usa 2,4 GHz |
+| Log mostra "senha errada?" / "handshake falhou" | Confira `WIFI_PASS` |
+| `olhos.local` não resolve | Algumas redes (e Windows sem Bonjour, VPNs, redes de visitante) bloqueiam mDNS: use o IP da serial/tela |
+| Chamadas por `olhos.local` lentas (até ~3 s) | Resolver mDNS no Windows varia por chamada: use o IP (`AGENT_DISPLAY_URL=http://<ip>`) |
+| Erro de caminho longo no Windows ao compilar | Mantenha `core_dir` num caminho curto (ex.: `C:/pio`) |
+| Rosto de lado | Ajuste `ROTATION` em `src/olhos/main.cpp` |
+
+## Créditos e licença
+
+- `lib/waveshare_amoled/` contém código adaptado dos exemplos oficiais da
+  [Waveshare](https://www.waveshare.com/wiki/ESP32-S3-Touch-AMOLED-1.43) para esta placa
+  (pinagem, leitura do ID da tela) e o driver `esp_lcd_sh8601` da Espressif, distribuídos sob a
+  licença **Apache-2.0**. Os avisos de copyright originais foram mantidos nos arquivos.
+- Para o restante do projeto, veja o arquivo `LICENSE` (se ainda não existir, nenhuma licença foi definida).
