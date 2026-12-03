@@ -2,6 +2,8 @@
 //   GET  http://olhos.local/estado            -> {"estado":"ocioso","estados":[...]}
 //   POST http://olhos.local/estado            corpo {"estado":"processando"} (ou só: processando)
 //   GET  http://olhos.local/estado?set=feliz  atalho para testar no navegador
+//   POST http://olhos.local/imagem  corpo = JPEG (Content-Type: image/jpeg),
+//        cabecalho opcional X-Segundos: 5 (0,5..120)
 // Descoberta: mDNS "olhos.local" e serviço DNS-SD _olhos._tcp (porta 80).
 #include "rede.h"
 #include <stdarg.h>
@@ -68,6 +70,13 @@ static GetStateFn get_state_fn;
 static const char *const *state_names;
 static int n_states;
 static bool services_up = false;
+static ShowImageFn image_fn;
+
+// upload da imagem: o corpo chega em pedaços e vai para um buffer na PSRAM
+#define IMG_MAX (512 * 1024)
+static uint8_t *up_buf;
+static size_t up_len;
+static bool up_overflow;
 
 // eventos do Wi-Fi chegam em outra tarefa: passam por uma fila até rede_loop()
 struct NetEv { arduino_event_id_t id; uint16_t reason; };
@@ -143,11 +152,47 @@ static void handle_estado() {
   }
 }
 
+static void handle_image_upload() {
+  HTTPRaw &raw = server.raw();
+  if (raw.status == RAW_START) {
+    if (!up_buf) up_buf = (uint8_t *)heap_caps_malloc(IMG_MAX, MALLOC_CAP_SPIRAM);
+    up_len = 0;
+    up_overflow = !up_buf;
+  } else if (raw.status == RAW_WRITE) {
+    if (up_overflow || up_len + raw.currentSize > IMG_MAX) { up_overflow = true; return; }
+    memcpy(up_buf + up_len, raw.buf, raw.currentSize);
+    up_len += raw.currentSize;
+  }
+}
+
+static void send_error(int code, const String &m) {
+  server.send(code, "application/json", "{\"ok\":false,\"erro\":\"" + json_escape(m) + "\"}");
+}
+
+static void handle_image() {
+  if (up_overflow) {
+    up_len = 0;
+    up_overflow = false;
+    return send_error(413, "imagem maior que 512 KB");
+  }
+  if (up_len == 0) return send_error(400, "envie um JPEG no corpo com Content-Type: image/jpeg");
+  // a query string não é lida quando o corpo vem cru: a duração vai no cabeçalho
+  float secs = server.hasHeader("X-Segundos") ? server.header("X-Segundos").toFloat() : 5.f;
+  secs = constrain(secs, 0.5f, 120.f);
+  String msg;
+  bool ok = image_fn && image_fn(up_buf, up_len, secs, msg);
+  up_len = 0;
+  if (!ok) return send_error(400, msg.length() ? msg : String("sem suporte a imagem"));
+  server.send(200, "application/json",
+              "{\"ok\":true,\"imagem\":\"" + json_escape(msg) + "\",\"segundos\":" + String(secs, 1) + "}");
+}
+
 static void handle_root() {
   String t = "olhos de robo\n\n"
              "GET  /estado              estado atual\n"
              "POST /estado              {\"estado\":\"<nome>\"}\n"
-             "GET  /estado?set=<nome>   atalho para o navegador\n\n"
+             "GET  /estado?set=<nome>   atalho para o navegador\n"
+             "POST /imagem              corpo = JPEG (Content-Type: image/jpeg), X-Segundos: 5\n\n"
              "estados:";
   for (int i = 0; i < n_states; i++) { t += ' '; t += state_names[i]; }
   server.send(200, "text/plain; charset=utf-8", t + "\n");
@@ -187,10 +232,15 @@ static void start_services() {
   }
   server.on("/", handle_root);
   server.on("/estado", handle_estado);
+  server.on("/imagem", HTTP_POST, handle_image, handle_image_upload);
+  static const char *headers[] = {"X-Segundos"};
+  server.collectHeaders(headers, 1);
   server.onNotFound([] { server.send(404, "text/plain", "nao encontrado\n"); });
   server.begin();
   services_up = true;
 }
+
+void rede_set_image_handler(ShowImageFn fn) { image_fn = fn; }
 
 void rede_loop() {
   NetEv e;
@@ -245,5 +295,6 @@ bool rede_begin(SetStateFn, GetStateFn, const char *const *, int) {
   return false;
 }
 void rede_loop() {}
+void rede_set_image_handler(ShowImageFn) {}
 
 #endif

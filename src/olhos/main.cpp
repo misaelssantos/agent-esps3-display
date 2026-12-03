@@ -14,6 +14,7 @@
 #include <Arduino.h>
 #include <math.h>
 #include "board.h"
+#include "jpeg_decoder.h"
 #include "rede.h"
 
 #define ROTATION 0  // 0, 90, 180 ou 270: gire se o rosto ficar de lado
@@ -326,7 +327,13 @@ static bool celebrating = false;
 static State before_celebrate = IDLE;
 static uint32_t celebrate_serial = 0;
 
+// imagem enviada pela rede: fica na tela até img_until ou até outra ação
+static uint16_t *img_fb;  // N x N, RGB565 com bytes trocados, na PSRAM
+static bool img_active = false, img_drawn = false;
+static uint32_t img_until = 0;
+
 static void set_state(State s) {
+  img_active = false;
   state_serial++;
   state = s;
   state_t = 0;
@@ -497,10 +504,69 @@ static void draw_net(uint16_t *buf, int y0, int rows) {
   }
 }
 
+static int which = 0;  // buffer da próxima faixa
+
+static void render_image() {
+  for (int y0 = 0; y0 < LCD_H; y0 += STRIP) {
+    int rows = min(STRIP, LCD_H - y0);
+    xSemaphoreTake(free_bufs, portMAX_DELAY);
+    uint16_t *buf = bufs[which];
+    which ^= 1;
+    memcpy(buf, img_fb + y0 * N, N * rows * 2);  // PSRAM -> RAM interna (o DMA lê daqui)
+    board_draw(board, 0, y0, N, y0 + rows, buf);
+  }
+}
+
+// Decodifica o JPEG e centraliza na tela. Imagens grandes são reduzidas por
+// 1/2, 1/4 ou 1/8 (o que o decodificador faz de graça) até o lado menor
+// ficar perto de 466, para preencher a tela redonda; o excesso é cortado.
+static bool show_image(const uint8_t *jpg, size_t len, float secs, String &msg) {
+  esp_jpeg_image_cfg_t cfg = {};
+  cfg.indata = (uint8_t *)jpg;
+  cfg.indata_size = len;
+  cfg.out_format = JPEG_IMAGE_FORMAT_RGB565;
+  cfg.flags.swap_color_bytes = 1;
+  esp_jpeg_image_output_t info;
+  if (esp_jpeg_get_image_info(&cfg, &info) != ESP_OK) {
+    msg = "JPEG invalido (use JPEG baseline, nao progressivo)";
+    return false;
+  }
+  int s = 0;
+  while (s < 3 && min(info.width, info.height) >> (s + 1) >= N) s++;
+  int w = (info.width + (1 << s) - 1) >> s, h = (info.height + (1 << s) - 1) >> s;
+  if (max(w, h) > 4 * N) { msg = "imagem grande demais"; return false; }
+  size_t cap = (size_t)(w + 16) * (h + 16) * 2;
+  uint16_t *tmp = (uint16_t *)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM);
+  if (!img_fb) img_fb = (uint16_t *)heap_caps_malloc(N * N * 2, MALLOC_CAP_SPIRAM);
+  if (!tmp || !img_fb) { free(tmp); msg = "sem memoria"; return false; }
+  cfg.out_scale = (esp_jpeg_image_scale_t)s;
+  cfg.outbuf = (uint8_t *)tmp;
+  cfg.outbuf_size = cap;
+  cfg.priv.read = 0;
+  if (esp_jpeg_decode(&cfg, &info) != ESP_OK) {
+    free(tmp);
+    msg = "falha ao decodificar o JPEG";
+    return false;
+  }
+  w = info.width; h = info.height;
+  memset(img_fb, 0, N * N * 2);
+  int ox = (N - w) / 2, oy = (N - h) / 2;  // negativo = corta as bordas
+  int x0 = max(0, -ox), x1 = min(w, N - ox);
+  for (int y = max(0, -oy); y < min(h, N - oy); y++)
+    memcpy(img_fb + (y + oy) * N + x0 + ox, tmp + y * w + x0, (x1 - x0) * 2);
+  free(tmp);
+
+  img_active = true;
+  img_drawn = false;
+  img_until = millis() + (uint32_t)(secs * 1000.f);
+  msg = String(w) + "x" + String(h);
+  Serial.printf("imagem: %s por %.1f s\n", msg.c_str(), secs);
+  return true;
+}
+
 static void render() {
   build_shapes();
   Color col = {cur.cr, cur.cg, cur.cb};
-  static int which = 0;
   for (int y0 = 0; y0 < LCD_H; y0 += STRIP) {
     int rows = min(STRIP, LCD_H - y0);
     xSemaphoreTake(free_bufs, portMAX_DELAY);
@@ -590,6 +656,7 @@ void setup() {
 
   // com Wi-Fi configurado a troca automática começa desligada: o agente comanda
   auto_cycle = !rede_begin(net_set_state, net_get_state, STATE_NAMES, NSTATES);
+  rede_set_image_handler(show_image);
 
   cur = target_for(IDLE);
   set_state(IDLE);
@@ -607,7 +674,10 @@ void loop() {
 
   uint16_t tx, ty;
   bool touching = board_read_touch(&tx, &ty);
-  if (touching && !was_touching) set_state((State)((state + 1) % NSTATES));
+  if (touching && !was_touching) {
+    if (img_active) img_active = false;  // toque tira a imagem
+    else set_state((State)((state + 1) % NSTATES));
+  }
   was_touching = touching;
 
   handle_serial();
@@ -615,8 +685,17 @@ void loop() {
   update_net(dt);
   if (auto_cycle && millis() - last_change > AUTO_MS) set_state((State)((state + 1) % NSTATES));
 
+  if (img_active && (int32_t)(millis() - img_until) >= 0) img_active = false;
+
   update(dt);
-  render();
+  if (!img_active) {
+    render();
+  } else if (!img_drawn) {  // imagem parada: desenha uma vez e só espera
+    render_image();
+    img_drawn = true;
+  } else {
+    delay(5);
+  }
 
   frames++;
   if (millis() - fps_t0 >= 30000) {

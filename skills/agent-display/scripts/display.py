@@ -2,18 +2,24 @@
 """Set or read the state of the robot-eyes display (agent-display skill).
 
 Usage:
-  display.py status [-v]     availability check: print current state (exit 1 if unreachable)
-  display.py <estado> [-v]   estado: ocioso | aguardando | processando | feliz | confuso
+  display.py status [-v]                     availability check: print current state (exit 1 if unreachable)
+  display.py <estado> [-v]                   estado: ocioso | aguardando | processando | feliz | confuso
+  display.py imagem <arquivo> [segundos] [-v]  show an image for N seconds (default 5, 0.5..120)
 
 Base URL: AGENT_DISPLAY_URL (default http://olhos.local). mDNS lookups can take
 seconds, so the resolved IP is cached in <tmp>/agent-display.ip and reused; on
-failure the name is re-resolved once. Setting a state exits 0 silently when the
-display is unreachable (-v explains on stderr). Unknown state names exit 2.
+failure the name is re-resolved once. Setting a state or image exits 0 silently
+when the display is unreachable (-v explains on stderr). Bad arguments exit 2.
+
+Images: the display decodes baseline JPEG (max 512 KB) and fills its round
+466x466 screen (center crop). With Pillow installed any format (PNG, WebP...)
+is converted and resized automatically; without it, send a baseline JPEG.
 """
-import json, os, socket, sys, tempfile, threading, urllib.parse, urllib.request
+import io, json, os, socket, sys, tempfile, threading, urllib.parse, urllib.request
 
 STATES = ("ocioso", "aguardando", "processando", "feliz", "confuso")
 CACHE = os.path.join(tempfile.gettempdir(), "agent-display.ip")
+SIZE = 466
 
 
 def resolve(host, timeout):
@@ -44,47 +50,82 @@ def cached(host):
         return None
 
 
-def call(ip, port, body, timeout):
-    url = "http://%s%s/estado" % (ip, ":%d" % port if port else "")
-    hdr = {"Content-Type": "application/json"} if body else {}
-    req = urllib.request.Request(url, data=body, headers=hdr, method="POST" if body else "GET")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode() or "{}")
+def call(ip, port, path, body, headers, timeout):
+    url = "http://%s%s%s" % (ip, ":%d" % port if port else "", path)
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST" if body else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode() or "{}")
+    except urllib.error.HTTPError as e:  # 400/413: the display answered, report its message
+        return json.loads(e.read().decode() or "{}")
+
+
+def load_image(path):
+    """Return JPEG bytes ready for the display, or raise ValueError."""
+    raw = open(path, "rb").read()
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        if raw[:2] != b"\xff\xd8":
+            raise ValueError("not a JPEG; install Pillow to convert other formats")
+        return raw
+    im = Image.open(io.BytesIO(raw)).convert("RGB")
+    im = ImageOps.fit(im, (SIZE, SIZE))  # fill the round screen, center crop
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=85, progressive=False)
+    return buf.getvalue()
 
 
 def main(argv):
     verbose = "-v" in argv
     args = [a for a in argv if a != "-v"]
-    if len(args) != 1:
+    if not args:
         print(__doc__.strip(), file=sys.stderr)
         return 2
     cmd = args[0].strip().lower()
-    if cmd != "status" and cmd not in STATES:
-        print("unknown state: %s (valid: %s)" % (cmd, ", ".join(STATES)), file=sys.stderr)
+    headers, path = {}, "/estado"
+    if cmd == "imagem" and len(args) in (2, 3):
+        try:
+            body = load_image(args[1])
+            secs = float(args[2]) if len(args) == 3 else 5.0
+        except (OSError, ValueError) as e:
+            print("imagem: %s" % e, file=sys.stderr)
+            return 2
+        path = "/imagem"
+        headers = {"Content-Type": "image/jpeg", "X-Segundos": "%g" % secs}
+        timeout = 8  # upload + decode
+    elif len(args) == 1 and (cmd == "status" or cmd in STATES):
+        body = None if cmd == "status" else json.dumps({"estado": cmd}).encode()
+        if body:
+            headers = {"Content-Type": "application/json"}
+        timeout = 5 if cmd == "status" else 2  # first check tolerates slow mDNS
+    else:
+        print("usage: display.py status | <%s> | imagem <arquivo> [segundos]" % "|".join(STATES), file=sys.stderr)
         return 2
+
     u = urllib.parse.urlsplit(os.environ.get("AGENT_DISPLAY_URL", "http://olhos.local"))
     host, port = u.hostname or "olhos.local", u.port
-    body = None if cmd == "status" else json.dumps({"estado": cmd}).encode()
-    timeout = 5 if cmd == "status" else 2  # first check tolerates slow mDNS
-
     data, err = None, None
     ip = None if cmd == "status" else cached(host)
     for attempt in range(2):
         try:
             if ip is None:
-                ip = resolve(host, timeout)
-            data = call(ip, port, body, timeout)
+                ip = resolve(host, 5 if cmd == "status" else 2)
+            data = call(ip, port, path, body, headers, timeout)
             break
-        except Exception as e:  # unreachable, timeout, HTTP error, bad JSON
+        except Exception as e:  # unreachable, timeout, bad JSON
             err, ip = e, None  # re-resolve once
     if data is None:
         if verbose:
             print("display unavailable at %s: %s" % (host, err), file=sys.stderr)
         return 1 if cmd == "status" else 0
+    if data.get("ok") is False:
+        print("display: %s" % data.get("erro", "erro"), file=sys.stderr)
+        return 0
     if cmd == "status":
         print(data.get("estado", ""))
     elif verbose:
-        print("display: %s (%s)" % (data.get("estado", cmd), ip), file=sys.stderr)
+        print("display: %s (%s)" % (data.get("imagem") or data.get("estado", cmd), ip), file=sys.stderr)
     return 0
 
 

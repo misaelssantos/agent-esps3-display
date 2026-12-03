@@ -100,8 +100,24 @@ Servidor na porta 80, **sem autenticação**. O nome do estado é aceito também
 | `GET /estado` | | `{"estado":"ocioso","estados":["ocioso","aguardando","processando","feliz","confuso"]}` |
 | `POST /estado` | `{"estado":"processando"}` com `Content-Type: application/json` | 200 `{"ok":true,"estado":"processando","estados":[...]}` |
 | `GET /estado?set=feliz` | | Igual ao POST (atalho para o navegador) |
+| `POST /imagem` | JPEG no corpo, `Content-Type: image/jpeg`, cabeçalho opcional `X-Segundos: 8` | 200 `{"ok":true,"imagem":"466x466","segundos":8.0}` |
 
 Estado desconhecido → **400** `{"ok":false,"erro":"estado desconhecido: x"}`.
+
+### Imagem
+
+`POST /imagem` mostra uma imagem no lugar dos olhos por `X-Segundos` segundos (0,5 a 120,
+padrão 5), ou até outra ação tomar o lugar: um novo estado, outra imagem ou um toque na tela.
+Depois os olhos voltam.
+
+- Formato: JPEG **baseline** (não progressivo), até 512 KB. O ideal é 466x466.
+- Imagens maiores são reduzidas por 1/2, 1/4 ou 1/8 até preencher a tela redonda, e as bordas
+  são cortadas: deixe o assunto no centro.
+- A duração vai no cabeçalho porque, com corpo binário, o servidor não lê a query string.
+- `skills/agent-display/scripts/display.py imagem <arquivo> [segundos]` converte qualquer formato
+  (PNG, WebP, JPEG progressivo) e ajusta para 466x466 se o Pillow estiver instalado.
+
+Erros: **400** se não for JPEG baseline ou o corpo vier vazio, **413** acima de 512 KB.
 
 Qualquer comando válido pela rede desliga a troca automática.
 
@@ -113,6 +129,7 @@ Envie sempre JSON com `Content-Type: application/json`; é a forma confiável.
 curl http://olhos.local/estado
 curl -X POST http://olhos.local/estado -H 'Content-Type: application/json' -d '{"estado":"processando"}'
 curl 'http://olhos.local/estado?set=confuso'
+curl -X POST http://olhos.local/imagem -H 'Content-Type: image/jpeg' -H 'X-Segundos: 8' --data-binary @foto.jpg
 ```
 
 ### Exemplos (PowerShell)
@@ -121,6 +138,7 @@ curl 'http://olhos.local/estado?set=confuso'
 Invoke-RestMethod http://olhos.local/estado
 Invoke-RestMethod -Method Post -Uri http://olhos.local/estado -ContentType 'application/json' -Body '{"estado":"processando"}'
 Invoke-RestMethod 'http://olhos.local/estado?set=feliz'
+Invoke-RestMethod -Method Post -Uri http://olhos.local/imagem -ContentType 'image/jpeg' -Headers @{ 'X-Segundos' = '8' } -InFile foto.jpg
 ```
 
 ## Descoberta na rede

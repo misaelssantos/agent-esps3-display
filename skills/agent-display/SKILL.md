@@ -1,6 +1,6 @@
 ---
 name: agent-display
-description: Show your own working status (thinking/working, waiting for the user, success, error/confused, idle) on a physical ESP32 "robot eyes" display on the local network, if one is reachable. Use at the start of a session to check for the display, then on major task transitions (start working, ask the user something, finish, fail). Silently skip if the display is not reachable.
+description: Show your own working status (thinking/working, waiting for the user, success, error/confused, idle) on a physical ESP32 "robot eyes" display on the local network, if one is reachable. Use at the start of a session to check for the display, then on major task transitions (start working, ask the user something, finish, fail). It can also show an image (chart, screenshot, photo) for a few seconds. Silently skip if the display is not reachable.
 ---
 
 # agent-display
@@ -63,7 +63,38 @@ State names are Portuguese; they are the API values. Send exactly these strings.
   the display for the rest of the session.
 - Always POST JSON with `Content-Type: application/json`.
 
-## 4. Commands
+## 4. Showing an image
+
+The display can show a picture for a few seconds instead of the eyes: a chart you generated, a
+screenshot of the result, a logo, a photo the user asked to see. It stays until the time runs out
+or until anything else replaces it (a new state, another image, a touch on the screen); then the
+eyes come back.
+
+- Use it only when the picture itself is useful to the user at that moment (they asked for it, or it
+  sums up a result better than words). Never for decoration on every step, never in a loop.
+- Format: baseline JPEG, up to 512 KB. The screen is round, 466x466: the image is scaled down to
+  fill it and the edges are cropped, so keep the subject in the center. The bundled `display.py`
+  converts and resizes any format (PNG, WebP, progressive JPEG...) when Pillow is installed.
+- Duration: header `X-Segundos` (0.5–120, default 5). A query string is ignored on this endpoint.
+- Sending a state right after an image replaces it immediately, so show the image after your
+  final state change (for example `feliz`, then the image).
+
+```bash
+python scripts/display.py imagem result.png 8     # exit 0 even if unreachable; errors on stderr
+sh scripts/display.sh imagem result.jpg 8         # curl version: send a baseline JPEG yourself
+curl -s -m 8 -X POST "http://<ip>/imagem" -H 'Content-Type: image/jpeg' -H 'X-Segundos: 8' \
+  --data-binary @result.jpg
+```
+
+```powershell
+Invoke-RestMethod -Method Post -Uri 'http://<ip>/imagem' -ContentType 'image/jpeg' `
+  -Headers @{ 'X-Segundos' = '8' } -InFile result.jpg -TimeoutSec 8
+```
+
+Responses: 200 `{"ok":true,"imagem":"466x466","segundos":8.0}`; 400 `{"ok":false,"erro":"..."}`
+(not a baseline JPEG, empty body); 413 if larger than 512 KB.
+
+## 5. Commands
 
 Preferred (stdlib Python, works on Windows/macOS/Linux; paths relative to this skill folder):
 
@@ -95,6 +126,7 @@ try { Invoke-RestMethod -Method Post -Uri 'http://<ip>/estado' -ContentType 'app
 | `GET /estado` | Current state and the list of valid states |
 | `POST /estado` with JSON `{"estado":"<name>"}` | Set state → 200 `{"ok":true,...}`, unknown → 400 `{"ok":false,"erro":"..."}` |
 | `GET /estado?set=<name>` | Same as POST (browser shortcut) |
+| `POST /imagem` with a JPEG body, `Content-Type: image/jpeg`, optional `X-Segundos: <n>` | Show the image for n seconds (default 5) or until another action |
 
 No authentication; LAN only. If `olhos.local` does not resolve on the user's network, the user can
 set `AGENT_DISPLAY_URL=http://<ip-of-the-board>`. The device also advertises DNS-SD `_olhos._tcp`.

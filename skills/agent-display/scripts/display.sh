@@ -1,6 +1,7 @@
 #!/bin/sh
 # Set or read the robot-eyes display state (agent-display skill).
 # Usage: display.sh status   |   display.sh <ocioso|aguardando|processando|feliz|confuso>
+#        display.sh imagem <arquivo.jpg> [segundos]   (baseline JPEG, ideally 466x466, max 512 KB)
 # Base URL: $AGENT_DISPLAY_URL (default http://olhos.local). mDNS can be slow, so the IP that
 # curl connected to is cached in ${TMPDIR:-/tmp}/agent-display.ip and reused (re-resolved once
 # on failure). Setting a state exits 0 silently when unreachable; `status` exits 1.
@@ -11,7 +12,10 @@ CACHE="${TMPDIR:-/tmp}/agent-display.ip"
 
 # req <timeout> <url> [json]: prints "<body>\n<ip>"
 req() {
-  if [ -n "$3" ]; then
+  if [ -n "$IMG" ]; then
+    curl -s -m "$1" -w '\n%{remote_ip}' -X POST "$2/imagem" -H 'Content-Type: image/jpeg' \
+      -H "X-Segundos: ${SECS:-5}" --data-binary "@$IMG"
+  elif [ -n "$3" ]; then
     curl -s -f -m "$1" -w '\n%{remote_ip}' -X POST "$2/estado" \
       -H 'Content-Type: application/json' -d "$3"
   else
@@ -22,7 +26,9 @@ req() {
 case "$1" in
   status) T=5; JSON="" ;;
   ocioso|aguardando|processando|feliz|confuso) T=2; JSON="{\"estado\":\"$1\"}" ;;
-  *) echo "usage: display.sh <status|ocioso|aguardando|processando|feliz|confuso>" >&2; exit 2 ;;
+  imagem) [ -f "$2" ] || { echo "imagem: arquivo nao encontrado: $2" >&2; exit 2; }
+          T=8; IMG="$2"; SECS="$3"; JSON="-" ;;
+  *) echo "usage: display.sh <status|ocioso|aguardando|processando|feliz|confuso|imagem <arquivo> [segundos]>" >&2; exit 2 ;;
 esac
 
 OUT=""
