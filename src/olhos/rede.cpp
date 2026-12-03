@@ -2,6 +2,7 @@
 //   GET  http://olhos.local/estado            -> {"estado":"ocioso","estados":[...]}
 //   POST http://olhos.local/estado            corpo {"estado":"processando"} (ou só: processando)
 //   GET  http://olhos.local/estado?set=feliz  atalho para testar no navegador
+//   alvo opcional: {"estado":"fora_do_ar","alvo":"api.exemplo.com"} ou ?set=...&alvo=...
 //   POST http://olhos.local/imagem  corpo = JPEG (Content-Type: image/jpeg),
 //        cabecalho opcional X-Segundos: 5 (0,5..120)
 // Descoberta: mDNS "olhos.local" e serviço DNS-SD _olhos._tcp (porta 80).
@@ -110,9 +111,14 @@ static String json_escape(const String &s) {
   return out;
 }
 
+static GetStateFn get_alvo_fn;
+void rede_set_alvo_getter(GetStateFn fn) { get_alvo_fn = fn; }
+
 static String state_json() {
   String j = "{\"estado\":\"";
   j += get_state_fn();
+  j += "\",\"alvo\":\"";
+  if (get_alvo_fn) j += json_escape(get_alvo_fn());
   j += "\",\"estados\":[";
   for (int i = 0; i < n_states; i++) {
     if (i) j += ',';
@@ -121,19 +127,35 @@ static String state_json() {
   return j + "]}";
 }
 
-// aceita {"estado":"x"} ou o nome puro no corpo
-static String extract_state(const String &body) {
-  int k = body.indexOf("\"estado\"");
-  if (k < 0) return body;
-  int colon = body.indexOf(':', k);
-  int q1 = colon < 0 ? -1 : body.indexOf('"', colon + 1);
-  int q2 = q1 < 0 ? -1 : body.indexOf('"', q1 + 1);
-  return (q2 < 0) ? String() : body.substring(q1 + 1, q2);
+// valor de texto de uma chave do JSON (parser mínimo; entende \" e \\); found=false se não existe
+static String json_field(const String &body, const char *key, bool &found) {
+  String k = String("\"") + key + "\"";
+  int i = body.indexOf(k);
+  found = false;
+  if (i < 0) return String();
+  int colon = body.indexOf(':', i + k.length());
+  int q = colon < 0 ? -1 : body.indexOf('"', colon + 1);
+  if (q < 0) return String();
+  String out;
+  for (int j = q + 1; j < (int)body.length(); j++) {
+    char c = body[j];
+    if (c == '\\' && j + 1 < (int)body.length()) { out += body[++j]; continue; }
+    if (c == '"') { found = true; return out; }
+    out += c;
+  }
+  return String();
 }
 
-static void apply(const String &name) {
+// aceita {"estado":"x","alvo":"y"} ou o nome puro no corpo
+static String extract_state(const String &body) {
+  bool found;
+  String v = json_field(body, "estado", found);
+  return found ? v : (body.indexOf("\"estado\"") < 0 ? body : String());
+}
+
+static void apply(const String &name, const String &alvo = String()) {
   String msg;
-  if (set_state_fn(name, msg)) {
+  if (set_state_fn(name, alvo, msg)) {
     server.send(200, "application/json", "{\"ok\":true," + state_json().substring(1));
   } else {
     server.send(400, "application/json", "{\"ok\":false,\"erro\":\"" + json_escape(msg) + "\"}");
@@ -144,9 +166,16 @@ static void handle_estado() {
   if (server.method() == HTTP_POST) {
     // envie JSON (Content-Type: application/json) ou texto puro (text/plain);
     // corpo de formulário sem "=" é descartado pelo WebServer
-    apply(extract_state(server.hasArg("estado") ? server.arg("estado") : server.arg("plain")));
+    if (server.hasArg("estado")) {
+      apply(server.arg("estado"), server.arg("alvo"));
+    } else {
+      String body = server.arg("plain");
+      bool found;
+      String alvo = json_field(body, "alvo", found);
+      apply(extract_state(body), alvo);
+    }
   } else if (server.hasArg("set")) {
-    apply(server.arg("set"));
+    apply(server.arg("set"), server.arg("alvo"));
   } else {
     server.send(200, "application/json", state_json());
   }
@@ -296,5 +325,6 @@ bool rede_begin(SetStateFn, GetStateFn, const char *const *, int) {
 }
 void rede_loop() {}
 void rede_set_image_handler(ShowImageFn) {}
+void rede_set_alvo_getter(GetStateFn) {}
 
 #endif

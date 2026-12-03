@@ -3,7 +3,10 @@
 
 Usage:
   display.py status [-v]                     availability check: print current state (exit 1 if unreachable)
-  display.py <estado> [-v]                   estado: ocioso | aguardando | processando | feliz | confuso
+  display.py <estado> [alvo] [-v]            estado: ocioso | aguardando | processando | feliz | confuso
+                                             | fora_do_ar | erro | recuperado (ou o nome do evento
+                                             monitoring.target.down | monitoring.errors.new |
+                                             monitoring.target.recovered); alvo: nome opcional na tela
   display.py imagem <arquivo> [segundos] [-v]  show an image for N seconds (default 5, 0.5..120)
 
 Base URL: AGENT_DISPLAY_URL (default http://olhos.local). mDNS lookups can take
@@ -17,7 +20,9 @@ is converted and resized automatically; without it, send a baseline JPEG.
 """
 import io, json, os, socket, sys, tempfile, threading, urllib.parse, urllib.request
 
-STATES = ("ocioso", "aguardando", "processando", "feliz", "confuso")
+STATES = ("ocioso", "aguardando", "processando", "feliz", "confuso",
+          "fora_do_ar", "erro", "recuperado",
+          "monitoring.target.down", "monitoring.errors.new", "monitoring.target.recovered")
 CACHE = os.path.join(tempfile.gettempdir(), "agent-display.ip")
 SIZE = 466
 
@@ -94,13 +99,17 @@ def main(argv):
         path = "/imagem"
         headers = {"Content-Type": "image/jpeg", "X-Segundos": "%g" % secs}
         timeout = 8  # upload + decode
-    elif len(args) == 1 and (cmd == "status" or cmd in STATES):
-        body = None if cmd == "status" else json.dumps({"estado": cmd}).encode()
+    elif (len(args) == 1 and cmd == "status") or (len(args) in (1, 2) and cmd in STATES):
+        req = {"estado": cmd}
+        if len(args) == 2:
+            req["alvo"] = args[1]  # nome do alvo mostrado embaixo dos olhos
+        body = None if cmd == "status" else json.dumps(req).encode()
         if body:
             headers = {"Content-Type": "application/json"}
         timeout = 5 if cmd == "status" else 2  # first check tolerates slow mDNS
     else:
-        print("usage: display.py status | <%s> | imagem <arquivo> [segundos]" % "|".join(STATES), file=sys.stderr)
+        print("usage: display.py status | <estado> [alvo] | imagem <arquivo> [segundos]", file=sys.stderr)
+        print("estados: %s" % ", ".join(STATES), file=sys.stderr)
         return 2
 
     u = urllib.parse.urlsplit(os.environ.get("AGENT_DISPLAY_URL", "http://olhos.local"))

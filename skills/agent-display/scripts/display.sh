@@ -1,6 +1,8 @@
 #!/bin/sh
 # Set or read the robot-eyes display state (agent-display skill).
-# Usage: display.sh status   |   display.sh <ocioso|aguardando|processando|feliz|confuso>
+# Usage: display.sh status   |   display.sh <estado> [alvo]
+#        estado: ocioso|aguardando|processando|feliz|confuso|fora_do_ar|erro|recuperado
+#                or monitoring.target.down|monitoring.errors.new|monitoring.target.recovered
 #        display.sh imagem <arquivo.jpg> [segundos]   (baseline JPEG, ideally 466x466, max 512 KB)
 # Base URL: $AGENT_DISPLAY_URL (default http://olhos.local). mDNS can be slow, so the IP that
 # curl connected to is cached in ${TMPDIR:-/tmp}/agent-display.ip and reused (re-resolved once
@@ -25,10 +27,17 @@ req() {
 
 case "$1" in
   status) T=5; JSON="" ;;
-  ocioso|aguardando|processando|feliz|confuso) T=2; JSON="{\"estado\":\"$1\"}" ;;
+  ocioso|aguardando|processando|feliz|confuso|fora_do_ar|erro|recuperado|monitoring.target.down|monitoring.errors.new|monitoring.target.recovered)
+    T=2
+    if [ -n "$2" ]; then
+      A=$(printf '%s' "$2" | sed 's/\\/\\\\/g; s/"/\\"/g')   # escapa \ e " para JSON
+      JSON="{\"estado\":\"$1\",\"alvo\":\"$A\"}"
+    else
+      JSON="{\"estado\":\"$1\"}"
+    fi ;;
   imagem) [ -f "$2" ] || { echo "imagem: arquivo nao encontrado: $2" >&2; exit 2; }
           T=8; IMG="$2"; SECS="$3"; JSON="-" ;;
-  *) echo "usage: display.sh <status|ocioso|aguardando|processando|feliz|confuso|imagem <arquivo> [segundos]>" >&2; exit 2 ;;
+  *) echo "usage: display.sh status | <estado> [alvo] | imagem <arquivo> [segundos]" >&2; exit 2 ;;
 esac
 
 OUT=""

@@ -1,7 +1,8 @@
 # agent-esps3-display
 
 Olhos de robô animados numa tela AMOLED redonda que mostram o estado de um agente de IA
-(ocioso, aguardando você, processando, feliz, confuso). O agente encontra a placa na rede
+(ocioso, aguardando você, processando, feliz, confuso) e eventos de monitoração (alvo fora do
+ar, erro novo, alvo recuperado), com o nome do alvo na tela. O agente encontra a placa na rede
 local por mDNS e troca o estado com uma chamada HTTP.
 
 Inclui uma skill ([`skills/agent-display`](skills/agent-display/SKILL.md)) para que qualquer
@@ -87,22 +88,31 @@ troca automática começa desligada: quem manda é o agente.
 Em qualquer modo:
 
 - **Toque na tela**: pula para o próximo estado
-- **Serial (115200)**: digite o nome do estado, `1`..`5`, ou `auto` (liga/desliga a troca
-  automática) e Enter
+- **Serial (115200)**: digite o nome do estado (ou `1`..`8`), opcionalmente seguido do nome do
+  alvo (`fora_do_ar api.exemplo.com`), ou `auto` (liga/desliga a troca automática) e Enter
 
 ## API HTTP
 
-Servidor na porta 80, **sem autenticação**. O nome do estado é aceito também como `1`..`5`.
+Servidor na porta 80, **sem autenticação**. O estado é aceito também como `1`..`8` ou pelo nome
+do evento de monitoração (`monitoring.target.down`, `monitoring.errors.new`,
+`monitoring.target.recovered`).
 
 | Método e rota | Corpo / parâmetro | Resposta |
 |---|---|---|
 | `GET /` | | Ajuda em texto puro |
-| `GET /estado` | | `{"estado":"ocioso","estados":["ocioso","aguardando","processando","feliz","confuso"]}` |
-| `POST /estado` | `{"estado":"processando"}` com `Content-Type: application/json` | 200 `{"ok":true,"estado":"processando","estados":[...]}` |
-| `GET /estado?set=feliz` | | Igual ao POST (atalho para o navegador) |
+| `GET /estado` | | `{"estado":"ocioso","alvo":"","estados":[...]}` |
+| `POST /estado` | `{"estado":"processando"}` ou `{"estado":"fora_do_ar","alvo":"api.exemplo.com"}`, com `Content-Type: application/json` | 200 `{"ok":true,"estado":"...","alvo":"...","estados":[...]}` |
+| `GET /estado?set=feliz&alvo=x` | | Igual ao POST (atalho para o navegador) |
 | `POST /imagem` | JPEG no corpo, `Content-Type: image/jpeg`, cabeçalho opcional `X-Segundos: 8` | 200 `{"ok":true,"imagem":"466x466","segundos":8.0}` |
 
 Estado desconhecido → **400** `{"ok":false,"erro":"estado desconhecido: x"}`.
+
+### Nome do alvo
+
+O campo opcional `alvo` (qualquer estado) aparece embaixo dos olhos, na cor da animação.
+Até 16 caracteres em letra grande, até ~25 em letra menor; acima disso é cortado e termina em
+`..`. Letras acentuadas aparecem sem acento; outros caracteres não ASCII viram `?`. A tela mostra
+um alvo por vez: o último enviado. Um novo estado sem `alvo` limpa o nome.
 
 ### Imagem
 
@@ -129,6 +139,7 @@ Envie sempre JSON com `Content-Type: application/json`; é a forma confiável.
 curl http://olhos.local/estado
 curl -X POST http://olhos.local/estado -H 'Content-Type: application/json' -d '{"estado":"processando"}'
 curl 'http://olhos.local/estado?set=confuso'
+curl -X POST http://olhos.local/estado -H 'Content-Type: application/json' -d '{"estado":"monitoring.target.down","alvo":"api.exemplo.com"}'
 curl -X POST http://olhos.local/imagem -H 'Content-Type: image/jpeg' -H 'X-Segundos: 8' --data-binary @foto.jpg
 ```
 
@@ -163,6 +174,17 @@ Invoke-RestMethod -Method Post -Uri http://olhos.local/imagem -ContentType 'imag
 | `processando` | Olhos semicerrados + anel girando | Trabalhando | Começou uma tarefa, rodando ferramentas, pensando |
 | `feliz` | Olhos em arco, pulando | Deu certo | Tarefa concluída com sucesso |
 | `confuso` | Olhos desiguais, balançando | Problema | Erro, bloqueio, incerteza, testes falhando |
+
+### Monitoração
+
+| Evento | Estado | Visual | Duração |
+|---|---|---|---|
+| `monitoring.target.down` | `fora_do_ar` | Susto (olhos arregalam, tremem e piscam em branco), viram um X vermelho e "caem"; anel vermelho pulsando como alarme e seta ▼ no topo | Fica até chegar outro estado |
+| `monitoring.errors.new` | `erro` | Falha de imagem (glitch), olhos âmbar franzidos com sobrancelhas em V, "!" piscando | ~3 s, depois volta ao estado anterior (com o alvo anterior) |
+| `monitoring.target.recovered` | `recuperado` | Anel verde se fecha em volta da tela, o X vira olhos felizes quicando, com brilhos | ~4 s, depois `ocioso` |
+
+Assim um `erro` passageiro não esconde um alvo que continua fora do ar. Os previews das três
+animações estão em [`previews/monitoracao.html`](previews/monitoracao.html) (abra no navegador).
 
 ## Para agentes de IA
 
@@ -220,6 +242,7 @@ src/olhos/wifi_secrets.example.h  modelo das credenciais (copie para wifi_secret
 src/teste_hw/main.cpp           teste de bancada da tela e do touch
 lib/waveshare_amoled/           inicialização da placa e driver da tela (código de terceiros)
 skills/agent-display/           skill para agentes de IA (SKILL.md + scripts)
+previews/monitoracao.html       preview no navegador das animações de monitoração
 ```
 
 ## Segurança

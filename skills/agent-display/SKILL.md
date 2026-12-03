@@ -1,6 +1,6 @@
 ---
 name: agent-display
-description: Show your own working status (thinking/working, waiting for the user, success, error/confused, idle) on a physical ESP32 "robot eyes" display on the local network, if one is reachable. Use at the start of a session to check for the display, then on major task transitions (start working, ask the user something, finish, fail). It can also show an image (chart, screenshot, photo) for a few seconds. Silently skip if the display is not reachable.
+description: Show your own working status (thinking/working, waiting for the user, success, error/confused, idle) on a physical ESP32 "robot eyes" display on the local network, if one is reachable. Use at the start of a session to check for the display, then on major task transitions (start working, ask the user something, finish, fail). Also use it to surface monitoring events (target down, new errors, target recovered) with the affected target's name. It can also show an image (chart, screenshot, photo) for a few seconds. Silently skip if the display is not reachable.
 ---
 
 # agent-display
@@ -29,7 +29,7 @@ Manual equivalent:
 curl -s -m 5 -w '\n%{remote_ip}\n' "${AGENT_DISPLAY_URL:-http://olhos.local}/estado"
 ```
 
-Expected: `{"estado":"ocioso","estados":["ocioso","aguardando","processando","feliz","confuso"]}`
+Expected: `{"estado":"ocioso","alvo":"","estados":["ocioso","aguardando","processando","feliz","confuso","fora_do_ar","erro","recuperado"]}`
 followed by the board's IP. If you are not using the script, remember that IP and use
 `http://<ip>` as the base URL for the rest of the session.
 
@@ -50,7 +50,39 @@ State names are Portuguese; they are the API values. Send exactly these strings.
 | Error, blocked, unsure how to proceed, tests failing, task aborted | `confuso` |
 | Idle, nothing to do, end of session | `ocioso` |
 
-## 3. Rules
+## 3. Monitoring events
+
+If you watch services, alerts or health checks (or relay events from a monitoring tool), show
+them on the display. Send the event name or the state name, plus the optional `alvo` (the affected
+target: host, service, URL, job), which appears under the eyes.
+
+| Event | State | Animation | How long |
+|---|---|---|---|
+| `monitoring.target.down` | `fora_do_ar` | Startled eyes turn into a red X, red alarm ring pulsing, ▼ at the top | Stays until another state arrives |
+| `monitoring.errors.new` | `erro` | Glitch, frowning amber eyes, blinking "!" | ~3 s, then returns to the previous state (and its `alvo`) |
+| `monitoring.target.recovered` | `recuperado` | Green ring closes around, the X turns into happy bouncing eyes with sparkles | ~4 s, then `ocioso` |
+
+```bash
+python scripts/display.py monitoring.target.down api.example.com
+python scripts/display.py erro "checkout: 12 novos erros"
+python scripts/display.py recuperado api.example.com
+curl -s -m 2 -X POST "http://<ip>/estado" -H 'Content-Type: application/json' \
+  -d '{"estado":"monitoring.target.down","alvo":"api.example.com"}'
+```
+
+- `alvo` is optional and works with any state. Keep it short: up to 16 characters show large, up
+  to ~25 smaller, longer names are cut and end in `..`. Accents are shown without the accent; other
+  non-ASCII characters become `?`.
+- Only one target is shown at a time: the last one sent. If several are down, send the most
+  important one, or a summary such as `3 alvos fora`.
+- `fora_do_ar` stays on screen on purpose. When the target comes back, send `recuperado` (or
+  `monitoring.target.recovered`) with the same `alvo`.
+- An `erro` alert comes back to whatever was on screen before, so it never hides a target that is
+  still down.
+- These events are about systems you monitor, not about your own work: keep using section 2 for
+  your own status. A monitoring event wins over your own status while it lasts.
+
+## 4. Rules
 
 - **Send only on transitions.** One call when the state changes, not on every tool call or message.
   If you are already `processando`, stay there across many tool calls.
@@ -63,7 +95,7 @@ State names are Portuguese; they are the API values. Send exactly these strings.
   the display for the rest of the session.
 - Always POST JSON with `Content-Type: application/json`.
 
-## 4. Showing an image
+## 5. Showing an image
 
 The display can show a picture for a few seconds instead of the eyes: a chart you generated, a
 screenshot of the result, a logo, a photo the user asked to see. It stays until the time runs out
@@ -94,7 +126,7 @@ Invoke-RestMethod -Method Post -Uri 'http://<ip>/imagem' -ContentType 'image/jpe
 Responses: 200 `{"ok":true,"imagem":"466x466","segundos":8.0}`; 400 `{"ok":false,"erro":"..."}`
 (not a baseline JPEG, empty body); 413 if larger than 512 KB.
 
-## 5. Commands
+## 6. Commands
 
 Preferred (stdlib Python, works on Windows/macOS/Linux; paths relative to this skill folder):
 
@@ -124,8 +156,8 @@ try { Invoke-RestMethod -Method Post -Uri 'http://<ip>/estado' -ContentType 'app
 | Request | Effect |
 |---|---|
 | `GET /estado` | Current state and the list of valid states |
-| `POST /estado` with JSON `{"estado":"<name>"}` | Set state → 200 `{"ok":true,...}`, unknown → 400 `{"ok":false,"erro":"..."}` |
-| `GET /estado?set=<name>` | Same as POST (browser shortcut) |
+| `POST /estado` with JSON `{"estado":"<name>","alvo":"<optional target>"}` | Set state (or monitoring event name) → 200 `{"ok":true,...}`, unknown → 400 `{"ok":false,"erro":"..."}` |
+| `GET /estado?set=<name>&alvo=<target>` | Same as POST (browser shortcut) |
 | `POST /imagem` with a JPEG body, `Content-Type: image/jpeg`, optional `X-Segundos: <n>` | Show the image for n seconds (default 5) or until another action |
 
 No authentication; LAN only. If `olhos.local` does not resolve on the user's network, the user can
