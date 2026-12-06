@@ -223,7 +223,7 @@ static void handle_settings() {
     if (body.length() > 256) return send_error(413, "JSON maior que 256 bytes");
     display::Settings next;
     if (strlen(body.c_str()) != body.length() || !display::parse_settings(body.c_str(), settings_get(), next))
-      return send_error(400, "ajustes invalidos: brilho 1..100, relogio true/false, estilo_relogio digital/analogico, inatividade_segundos 1..3600, rotacao 0/90/180/270/auto");
+      return send_error(400, "ajustes invalidos: brilho 1..100, relogio true/false, estilo_relogio digital/analogico/hibrido, inatividade_segundos 1..3600, rotacao 0/90/180/270/auto");
     if (next.rotation == display::Rotation::Auto && !settings_accel() &&
         settings_get().rotation != display::Rotation::Auto)
       return send_error(503, "sensor de orientacao indisponivel; use rotacao manual");
@@ -233,8 +233,9 @@ static void handle_settings() {
   const auto &s = settings_get();
   String out = "{\"ok\":true,\"brilho\":" + String(s.brightness);
   out += s.clock ? ",\"relogio\":true" : ",\"relogio\":false";
-  out += s.clock_style == display::ClockStyle::Analog ? ",\"estilo_relogio\":\"analogico\"" : ",\"estilo_relogio\":\"digital\"";
-  out += ",\"inatividade_segundos\":" + String(s.idle_seconds) + ",\"rotacao\":";
+  out += ",\"estilo_relogio\":\"";
+  out += display::clock_style_id(s.clock_style);
+  out += "\",\"inatividade_segundos\":" + String(s.idle_seconds) + ",\"rotacao\":";
   out += s.rotation == display::Rotation::Auto ? String("\"auto\"") : String(display::rotation_degrees(s.rotation));
   out += ",\"rotacao_atual\":" + String(settings_turn() * 90);
   out += settings_accel() ? ",\"rotacao_auto_disponivel\":true" : ",\"rotacao_auto_disponivel\":false";

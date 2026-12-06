@@ -114,19 +114,24 @@ Estado desconhecido → **400** `{"ok":false,"erro":"estado desconhecido: x"}`.
 
 Deslize do topo para baixo para abrir **Brilho**. Deslize para a esquerda para ir a **Relógio** e **Rotação**, ou para a direita para voltar uma página. Na página Brilho, arraste fora da barra para navegar. Na página Relógio, os botões `−30`, `−1`, `+1`, `+30` ajustam os segundos até o protetor aparecer.
 
+Toque no nome do mostrador para alternar entre **Digital**, **Analógico** e **Híbrido**.
+O Híbrido, inspirado em *De Volta para o Futuro*, mostra a hora em vermelho, a data em verde
+e o estado do agente, o Wi-Fi e o alvo atual em âmbar. Veja a [imagem comparativa](previews/mostradores.png)
+ou abra a [prévia com hora ao vivo](previews/mostradores.html) no navegador.
+
 O **X** ou 15 segundos sem tocar fecham os ajustes e retornam aos olhos. O tempo do protetor de tela começa a contar depois que o painel fecha. Os mesmos ajustes são acessíveis via API e persistem após reiniciar.
 
 ```bash
 curl http://olhos.local/configuracoes
 curl -X POST http://olhos.local/configuracoes -H 'Content-Type: application/json' \
-  -d '{"brilho":45,"relogio":true,"estilo_relogio":"analogico","inatividade_segundos":60,"rotacao":"auto"}'
+  -d '{"relogio":true,"estilo_relogio":"hibrido"}'
 ```
 
 | Campo | Valores | Padrão |
 |---|---|---|
 | `brilho` | 1–100% | 100 |
 | `relogio` | `true` / `false` | `false` |
-| `estilo_relogio` | `"digital"` (24 h) / `"analogico"` (hora e minuto) | `"digital"` |
+| `estilo_relogio` | `"digital"` (24 h), `"analogico"` (hora e minuto) ou `"hibrido"` (hora, data e status) | `"digital"` |
 | `inatividade_segundos` | 1–3600 s antes de o relógio aparecer | 60 |
 | `rotacao` | 0, 90, 180, 270 (graus) ou `"auto"` | 0 |
 
@@ -278,6 +283,7 @@ src/teste_hw/main.cpp           teste de bancada da tela e do touch
 lib/waveshare_amoled/           inicialização da placa e driver da tela (código de terceiros)
 skills/agent-display/           skill para agentes de IA (SKILL.md + scripts)
 previews/monitoracao.html       preview no navegador das animações de monitoração
+previews/mostradores.html       preview no navegador das opções de mostrador
 ```
 
 ## Segurança

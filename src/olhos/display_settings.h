@@ -5,9 +5,21 @@
 namespace display {
 
 enum class Rotation : uint8_t { Deg0, Deg90, Deg180, Deg270, Auto };
-enum class ClockStyle : uint8_t { Digital, Analog };
+enum class ClockStyle : uint8_t { Digital, Analog, Hybrid };
 constexpr int min_brightness = 1, max_brightness = 100;
 constexpr int min_idle = 1, max_idle = 3600;
+
+constexpr const char *clock_style_id(ClockStyle style) {
+  switch (style) {
+    case ClockStyle::Analog: return "analogico";
+    case ClockStyle::Hybrid: return "hibrido";
+    default: return "digital";
+  }
+}
+
+constexpr ClockStyle next_clock_style(ClockStyle style) {
+  return style == ClockStyle::Hybrid ? ClockStyle::Digital : ClockStyle(int(style) + 1);
+}
 
 struct Settings {
   int brightness = 100;
@@ -25,7 +37,7 @@ struct Settings {
 constexpr int rotation_degrees(Rotation r) { return static_cast<int>(r) * 90; }
 constexpr bool in_range(int n, int lo, int hi) { return n >= lo && n <= hi; }
 
-// One versioned NVS key, so a partial update is always saved as one record.
+// Bit 24 extends the clock style. Older records leave it clear.
 constexpr uint32_t pack(const Settings &s) {
   return s.brightness | (uint32_t(s.clock) << 7) |
          (uint32_t(s.idle_seconds) << 8) | (uint32_t(s.rotation) << 20) |
@@ -34,9 +46,10 @@ constexpr uint32_t pack(const Settings &s) {
 
 constexpr Settings unpack(uint32_t word) {
   const Settings s{int(word & 127), bool(word & 128), int((word >> 8) & 4095), Rotation((word >> 20) & 7),
-                   ClockStyle((word >> 23) & 1)};
-  return !(word >> 24) && in_range(s.brightness, min_brightness, max_brightness) &&
-         in_range(s.idle_seconds, min_idle, max_idle) && s.rotation <= Rotation::Auto ? s : Settings{};
+                   ClockStyle((word >> 23) & 3)};
+  return !(word >> 25) && in_range(s.brightness, min_brightness, max_brightness) &&
+         in_range(s.idle_seconds, min_idle, max_idle) && s.rotation <= Rotation::Auto &&
+         s.clock_style <= ClockStyle::Hybrid ? s : Settings{};
 }
 
 // This endpoint accepts a bounded, flat object with ASCII keys and scalar values.
@@ -89,6 +102,7 @@ constexpr bool parse_settings(const char *p, const Settings &base, Settings &out
     } else if (field == 16) {
       if (match("\"digital\"")) next.clock_style = ClockStyle::Digital;
       else if (match("\"analogico\"")) next.clock_style = ClockStyle::Analog;
+      else if (match("\"hibrido\"")) next.clock_style = ClockStyle::Hybrid;
       else return false;
     } else if (match("\"auto\"")) {
       next.rotation = Rotation::Auto;

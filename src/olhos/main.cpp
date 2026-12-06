@@ -911,6 +911,7 @@ static constexpr PanelRect rotation_button(int i) {
                : PanelRect{105, 273, 255, 47};
 }
 static const char *const ROTATION_LABELS[] = {"0", "90", "180", "270", "AUTO"};
+static const char *const CLOCK_STYLE_LABELS[] = {"DIGITAL", "ANALOGICO", "HIBRIDO"};
 
 static void draw_settings_panel(uint16_t *buf, int y0, int rows) {
   auto text = [&](const char *s, int x, int y, int scale, Color c = UI_TEXT) {
@@ -941,7 +942,7 @@ static void draw_settings_panel(uint16_t *buf, int y0, int rows) {
     case display::SettingsPage::Clock: {
       text("RELOGIO", 233, 91, 4);
       button(settings.clock ? "LIGADO" : "DESLIGADO", CLOCK_POWER, settings.clock);
-      button(settings.clock_style == display::ClockStyle::Analog ? "ANALOGICO" : "DIGITAL", CLOCK_STYLE, true);
+      button(CLOCK_STYLE_LABELS[int(settings.clock_style)], CLOCK_STYLE, true);
       snprintf(line, sizeof(line), "%d S PARA ATIVAR", settings.idle_seconds);
       text(line, 233, 225, 3);
       const char *steps[] = {"-30", "-1", "+1", "+30"};
@@ -983,13 +984,102 @@ static void draw_analog_clock(uint16_t *buf, int y0, int rows, int cx, int cy, c
            [&](float x, float y) { return hypotf(x - cx, y - cy) - 7; });
 }
 
+// Glifos de sete segmentos nas mesmas proporções da prévia do mostrador híbrido.
+static void draw_led_digits(uint16_t *buf, int y0, int rows, const char *value,
+                            float cx, int top, float scale, Color lit) {
+  static constexpr uint8_t masks[] = {63, 6, 91, 79, 102, 109, 125, 7, 127, 111};
+  static constexpr display::Point segments[] = {{5, 0}, {25, 5}, {25, 29}, {5, 49},
+                                                {0, 29}, {0, 5}, {5, 24}};
+  auto stride = [](char c) { return c >= '0' && c <= '9' ? 36 : 18; };
+  int width = 0;
+  for (const char *c = value; *c; ++c) width += stride(*c);
+  float left = cx - width * scale / 2;
+  const Color dim{lit.r / 14, lit.g / 14, lit.b / 14};
+  const float tip = 2.5f * scale, half_length = 9.5f * scale;
+  for (const char *c = value; *c; ++c) {
+    if (*c >= '0' && *c <= '9') {
+      for (int i = 0; i < 7; ++i) {
+        const bool horizontal = i == 0 || i == 3 || i == 6;
+        const float hw = horizontal ? half_length : tip;
+        const float hh = horizontal ? tip : half_length;
+        const float x = left + segments[i].x * scale + hw, y = top + segments[i].y * scale + hh;
+        const Color ink = (masks[*c - '0'] & (1 << i)) ? lit : dim;
+        draw_sdf(buf, y0, rows, x - hw, y - hh, x + hw, y + hh, ink, 1.f, [=](float px, float py) {
+          const float u = fabsf(horizontal ? px - x : py - y);
+          const float v = fabsf(horizontal ? py - y : px - x);
+          return fmaxf(v - tip, (u + 1.2f * v - half_length) * 0.64f);
+        });
+      }
+    } else if (*c == ':') {
+      for (int offset : {18, 36}) {
+        const float x = left + 9 * scale, y = top + offset * scale, r = 2.6f * scale;
+        draw_sdf(buf, y0, rows, x - r, y - r, x + r, y + r, lit, 1.f,
+                 [=](float px, float py) { return hypotf(px - x, py - y) - r; });
+      }
+    } else if (*c == '/') {
+      const BrowShape mark{left + 4 * scale, top + 39 * scale,
+                           left + 13 * scale, top + 14 * scale, 1.5f * scale, 1.f};
+      draw_sdf(buf, y0, rows, mark.ax - mark.th, mark.by - mark.th,
+               mark.bx + mark.th, mark.ay + mark.th, lit, 0.65f,
+               [&](float x, float y) { return brow_sdf(mark, x, y); });
+    }
+    left += stride(*c) * scale;
+  }
+}
+
+static void draw_hybrid_clock(uint16_t *buf, int y0, int rows, int dx, int dy,
+                              const char *time, const char *date, RedeStatus net) {
+  constexpr Color red{255, 97, 81}, green{127, 243, 151}, amber{255, 206, 115}, label{197, 182, 158};
+  auto text = [&](const char *value, int x, int top, int scale, Color color, int width = N) {
+    draw_text(buf, y0, rows, value, x + dx, top + dy, scale, width, color, 1.f);
+  };
+  auto frame = [&](int left, int top, int w, int h, Color color) {
+    const EyeShape shape{left + dx + w / 2.f, top + dy + h / 2.f, w / 2.f, h / 2.f, 8.f};
+    draw_sdf(buf, y0, rows, left + dx, top + dy, left + dx + w, top + dy + h, color, 0.3f,
+             [&](float x, float y) { return fabsf(eye_sdf(shape, x, y)) - 0.65f; });
+    box(buf, y0, rows, left + dx + 10, top + dy, 20, 1, {color.r * 0.65f, color.g * 0.65f, color.b * 0.65f});
+  };
+  for (int i = 0; i < 60; ++i) {
+    const bool major = i % 5 == 0;
+    const float angle = i * (6.283185307f / 60);
+    const float x = N / 2 + dx + sinf(angle) * 211, y = N / 2 + dy - cosf(angle) * 211;
+    const float r = major ? 2.f : 1.f;
+    draw_sdf(buf, y0, rows, x - r, y - r, x + r, y + r, label, major ? 0.45f : 0.18f,
+             [=](float px, float py) { return hypotf(px - x, py - y) - r; });
+  }
+  text("TEMPO PRESENTE", N / 2, 89, 2, label);
+  frame(75, 116, 316, 102, red);
+  draw_led_digits(buf, y0, rows, time, N / 2 + dx, 130 + dy, 1.4f, red);
+  draw_led_digits(buf, y0, rows, date, N / 2 + dx, 234 + dy, 0.69f, green);
+
+  static const char *const agent_labels[NSTATES] = {
+    "OCIOSO", "AGUARDA", "OCUPADO", "FELIZ", "CONFUSO", "FORA", "ERRO", "OK"
+  };
+  static const char *const network_labels[] = {"DESLIG.", "CONECTA", "ONLINE", "OFFLINE"};
+  char target[8];
+  if (!alvo[0]) strcpy(target, "--");
+  else if (strlen(alvo) > sizeof(target) - 1) snprintf(target, sizeof(target), "%.5s..", alvo);
+  else strcpy(target, alvo);
+  const char *titles[] = {"AGENTE", "WI-FI", "ALVO"};
+  const char *values[] = {agent_labels[state], network_labels[net], target};
+  for (int i = 0; i < 3; ++i) {
+    const int x = 81 + i * 103;
+    frame(x, 294, 98, 58, amber);
+    text(titles[i], x + 49, 302, 2, label, 90);
+    text(values[i], x + 49, 325, 2, amber, 90);
+  }
+}
+
 static void render_overlay(bool panel, time_t epoch) {
-  char time_text[6] = "";
+  char time_text[6] = "", date_text[11] = "";
   int phase = 0;
   struct tm local{};
+  const auto net = rede_status();
   if (!panel) {
     localtime_r(&epoch, &local);
     strftime(time_text, sizeof(time_text), "%H:%M", &local);
+    if (settings.clock_style == display::ClockStyle::Hybrid)
+      strftime(date_text, sizeof(date_text), "%d/%m/%Y", &local);
     phase = local.tm_min % 4;
   }
   for (int y0 = 0; y0 < LCD_H; y0 += STRIP) {
@@ -1003,11 +1093,17 @@ static void render_overlay(bool panel, time_t epoch) {
     } else {
       // Reposition slightly to avoid keeping the same OLED pixels lit all night.
       const int shift_x[] = {-7, 7, 7, -7}, shift_y[] = {-5, -5, 5, 5};
-      if (settings.clock_style == display::ClockStyle::Analog) {
-        draw_analog_clock(buf, y0, rows, N / 2 + shift_x[phase], N / 2 + shift_y[phase], local);
-      } else {
-        draw_text(buf, y0, rows, time_text, N / 2.f + shift_x[phase], 193 + shift_y[phase],
-                  11, N, UI_DIM, 1.f);
+      const int dx = shift_x[phase], dy = shift_y[phase];
+      switch (settings.clock_style) {
+        case display::ClockStyle::Digital:
+          draw_text(buf, y0, rows, time_text, N / 2.f + dx, 193 + dy, 11, N, UI_DIM, 1.f);
+          break;
+        case display::ClockStyle::Analog:
+          draw_analog_clock(buf, y0, rows, N / 2 + dx, N / 2 + dy, local);
+          break;
+        case display::ClockStyle::Hybrid:
+          draw_hybrid_clock(buf, y0, rows, dx, dy, time_text, date_text, net);
+          break;
       }
     }
     board_draw(board, 0, y0, N, y0 + rows, buf);
@@ -1023,7 +1119,7 @@ static void panel_tap(display::Point p) {
     case display::SettingsPage::Clock:
       if (CLOCK_POWER.contains(p)) next.clock = !next.clock;
       if (CLOCK_STYLE.contains(p))
-        next.clock_style = next.clock_style == display::ClockStyle::Analog ? display::ClockStyle::Digital : display::ClockStyle::Analog;
+        next.clock_style = display::next_clock_style(next.clock_style);
       for (int i = 0; i < 4; ++i) {
         if (clock_step(i).contains(p)) {
           const int steps[] = {-30, -1, 1, 30};
@@ -1203,6 +1299,8 @@ void loop() {
   static uint32_t last_sample = 0;
   static time_t drawn_minute = 0;
   static uint8_t clock_turn = 0;
+  static uint32_t clock_state = 0;
+  static RedeStatus clock_net = REDE_DESLIGADA;
   static uint32_t fps_t0 = millis();
   static int frames = 0;
 
@@ -1254,10 +1352,15 @@ void loop() {
     if (panel_dirty) { render_overlay(true, 0); panel_dirty = false; }
     else delay(10);
   } else if (clock_visible) {
-    if (!screen_clock || drawn_minute != epoch / 60 || clock_turn != active_turn) {
+    const auto net = rede_status();
+    const bool hybrid_changed = settings.clock_style == display::ClockStyle::Hybrid &&
+                                (clock_state != state_serial || clock_net != net);
+    if (!screen_clock || drawn_minute != epoch / 60 || clock_turn != active_turn || hybrid_changed) {
       render_overlay(false, epoch);
       drawn_minute = epoch / 60;
       clock_turn = active_turn;
+      clock_state = state_serial;
+      clock_net = net;
     } else delay(10);
   } else {
     render(dizzy ? shake_reaction.elapsed(now_ms) / 1000.f : -1.f);

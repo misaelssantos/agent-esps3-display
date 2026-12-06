@@ -68,6 +68,24 @@ constexpr bool settings_behavior() {
 
 static_assert(settings_behavior(), "regression in the display settings");
 
+constexpr bool hybrid_style_keeps_existing_settings() {
+  using namespace display;
+  const Settings digital = unpack(0x300ca0u);
+  const Settings analog = unpack(0xb00ca0u);
+  Settings hybrid;
+  if (!parse_settings(R"({"estilo_relogio":"hibrido"})", analog, hybrid)) return false;
+  return digital.clock_style == ClockStyle::Digital && analog.clock_style == ClockStyle::Analog &&
+         hybrid.clock_style == ClockStyle::Hybrid &&
+         hybrid.brightness == 32 && hybrid.clock && hybrid.idle_seconds == 12 &&
+         hybrid.rotation == Rotation::Deg270 && unpack(pack(hybrid)) == hybrid &&
+         next_clock_style(digital.clock_style) == analog.clock_style &&
+         next_clock_style(analog.clock_style) == hybrid.clock_style &&
+         next_clock_style(hybrid.clock_style) == digital.clock_style &&
+         unpack(0x1b00ca0u) == Settings{};
+}
+
+static_assert(hybrid_style_keeps_existing_settings(), "hybrid style persists alongside legacy styles");
+
 constexpr bool settings_pages_follow_horizontal_swipes() {
   using namespace display;
   SettingsPanel panel;

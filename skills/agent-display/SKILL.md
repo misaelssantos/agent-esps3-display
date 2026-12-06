@@ -1,6 +1,6 @@
 ---
 name: agent-display
-description: Use when a physical ESP32 robot-eyes display should show agent status, monitoring events, or a temporary image, or when the user asks about its brightness, digital/analog clock screensaver, inactivity delay, screen rotation, accelerometer, or shake animation.
+description: Use when a physical ESP32 robot-eyes display should show agent status, monitoring events, or a temporary image, or when the user asks about its brightness, digital, analog, or hybrid clock screensaver, inactivity delay, screen rotation, accelerometer, or shake animation.
 ---
 
 # agent-display
@@ -130,13 +130,16 @@ Responses: 200 `{"ok":true,"imagem":"466x466","segundos":8.0}`; 400 `{"ok":false
 
 Swipe down from the top to open **Ajustes** at **Brilho**. Swipe left to reach **Relógio** and **Rotação**, or right to go back. Start the swipe outside the brightness slider to change pages. **X** or 15 seconds without touch returns to the eyes and starts the separate clock screensaver timer.
 
+On **Relógio**, tap the current style to cycle through **Digital**, **Analógico**, and **Híbrido**.
+The hybrid face shows local time in red, the date in green, and agent state, Wi-Fi, and the current target in amber.
+
 The panel and API share persistent settings. Only change them when the user asks. Use `GET /configuracoes` to inspect them and `POST /configuracoes` with a JSON object containing only the fields to change.
 
 | Field | Accepted values | Default |
 |---|---|---|
 | `brilho` | Integer 1–100 (%) | 100 |
 | `relogio` | Boolean `true` / `false` | `false` |
-| `estilo_relogio` | `"digital"` / `"analogico"` | `"digital"` |
+| `estilo_relogio` | `"digital"`, `"analogico"`, or `"hibrido"` | `"digital"` |
 | `inatividade_segundos` | Integer 1–3600: delay **before** the clock appears | 60 |
 | `rotacao` | Number 0, 90, 180, 270, or string `"auto"` | 0 |
 
@@ -144,7 +147,7 @@ The panel and API share persistent settings. Only change them when the user asks
 base="${AGENT_DISPLAY_URL:-http://olhos.local}"
 curl -fsS -m 5 "$base/configuracoes"
 curl -fsS -m 5 -X POST "$base/configuracoes" -H 'Content-Type: application/json' \
-  -d '{"brilho":45,"relogio":true,"estilo_relogio":"analogico","inatividade_segundos":60,"rotacao":"auto"}'
+  -d '{"relogio":true,"estilo_relogio":"hibrido"}'
 ```
 
 Both responses include the settings and read-only `rotacao_atual` (degrees), `rotacao_auto_disponivel`, `hora_sincronizada`, and `relogio_visivel`. Do not send those read-only fields back in a POST. Invalid fields or values return **400** and leave every setting unchanged. A **404** means the route isn't present in the installed firmware; **503** when enabling `"auto"` means use a manual angle.
