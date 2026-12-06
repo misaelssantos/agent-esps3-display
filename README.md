@@ -153,7 +153,7 @@ um alvo por vez: o último enviado. Um novo estado sem `alvo` limpa o nome.
 
 `POST /imagem` mostra uma imagem no lugar dos olhos por `X-Segundos` segundos (0,5 a 120,
 padrão 5), ou até outra ação tomar o lugar: um novo estado, outra imagem ou um toque na tela.
-Depois os olhos voltam.
+Ao expirar, o display volta aos olhos ou exibe o relógio se o protetor estiver ligado e o tempo de inatividade já tiver passado.
 
 - Formato: JPEG **baseline** (não progressivo), até 512 KB. O ideal é 466x466.
 - Imagens maiores são reduzidas por 1/2, 1/4 ou 1/8 até preencher a tela redonda, e as bordas

@@ -99,8 +99,8 @@ curl -s -m 2 -X POST "http://<ip>/estado" -H 'Content-Type: application/json' \
 
 The display can show a picture for a few seconds instead of the eyes: a chart you generated, a
 screenshot of the result, a logo, a photo the user asked to see. It stays until the time runs out
-or until anything else replaces it (a new state, another image, a touch on the screen); then the
-eyes come back.
+or until anything else replaces it (a new state, another image, a touch on the screen). When it
+expires, the display resumes the eyes or shows the clock if the enabled screensaver is already due.
 
 - Use it only when the picture itself is useful to the user at that moment (they asked for it, or it
   sums up a result better than words). Never for decoration on every step, never in a loop.
