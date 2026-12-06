@@ -58,9 +58,13 @@ RedeStatus rede_status() { return status; }
 #include <ESPmDNS.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <time.h>
 
 #ifndef HOSTNAME
 #define HOSTNAME "olhos"
+#endif
+#ifndef DISPLAY_TZ
+#define DISPLAY_TZ "<-03>3"  // Fortaleza (UTC-3); pode ser sobrescrito em wifi_secrets.h
 #endif
 
 #define RETRY_MS 20000  // sem IP depois disso: recomeça a conexão
@@ -72,6 +76,11 @@ static const char *const *state_names;
 static int n_states;
 static bool services_up = false;
 static ShowImageFn image_fn;
+static GetSettingsFn settings_get;
+static ApplySettingsFn settings_apply;
+static GetTurnFn settings_turn;
+static GetFlagFn settings_accel;
+static GetFlagFn settings_clock_visible;
 
 // upload da imagem: o corpo chega em pedaços e vai para um buffer na PSRAM
 #define IMG_MAX (512 * 1024)
@@ -198,6 +207,42 @@ static void send_error(int code, const String &m) {
   server.send(code, "application/json", "{\"ok\":false,\"erro\":\"" + json_escape(m) + "\"}");
 }
 
+static void handle_settings() {
+  if (server.method() != HTTP_GET && server.method() != HTTP_POST) {
+    server.sendHeader("Allow", "GET, POST");
+    return send_error(405, "use GET ou POST");
+  }
+  if (server.method() == HTTP_POST) {
+    String type = server.header("Content-Type");
+    int sep = type.indexOf(';');
+    if (sep >= 0) type = type.substring(0, sep);
+    type.trim();
+    if (!type.equalsIgnoreCase("application/json")) return send_error(415, "envie application/json");
+    if (server.args() != 1 || server.argName(0) != "plain") return send_error(400, "envie somente o corpo JSON");
+    const String body = server.arg("plain");
+    if (body.length() > 256) return send_error(413, "JSON maior que 256 bytes");
+    display::Settings next;
+    if (strlen(body.c_str()) != body.length() || !display::parse_settings(body.c_str(), settings_get(), next))
+      return send_error(400, "ajustes invalidos: brilho 1..100, relogio true/false, estilo_relogio digital/analogico, inatividade_segundos 1..3600, rotacao 0/90/180/270/auto");
+    if (next.rotation == display::Rotation::Auto && !settings_accel() &&
+        settings_get().rotation != display::Rotation::Auto)
+      return send_error(503, "sensor de orientacao indisponivel; use rotacao manual");
+    if (!settings_apply(next)) return send_error(500, "nao foi possivel salvar os ajustes");
+  }
+
+  const auto &s = settings_get();
+  String out = "{\"ok\":true,\"brilho\":" + String(s.brightness);
+  out += s.clock ? ",\"relogio\":true" : ",\"relogio\":false";
+  out += s.clock_style == display::ClockStyle::Analog ? ",\"estilo_relogio\":\"analogico\"" : ",\"estilo_relogio\":\"digital\"";
+  out += ",\"inatividade_segundos\":" + String(s.idle_seconds) + ",\"rotacao\":";
+  out += s.rotation == display::Rotation::Auto ? String("\"auto\"") : String(display::rotation_degrees(s.rotation));
+  out += ",\"rotacao_atual\":" + String(settings_turn() * 90);
+  out += settings_accel() ? ",\"rotacao_auto_disponivel\":true" : ",\"rotacao_auto_disponivel\":false";
+  out += settings_clock_visible() ? ",\"relogio_visivel\":true" : ",\"relogio_visivel\":false";
+  out += time(nullptr) >= 1704067200 ? ",\"hora_sincronizada\":true}" : ",\"hora_sincronizada\":false}";
+  server.send(200, "application/json", out);
+}
+
 static void handle_image() {
   if (up_overflow) {
     up_len = 0;
@@ -221,6 +266,8 @@ static void handle_root() {
              "GET  /estado              estado atual\n"
              "POST /estado              {\"estado\":\"<nome>\"}\n"
              "GET  /estado?set=<nome>   atalho para o navegador\n"
+             "GET  /configuracoes      brilho, relogio e rotacao\n"
+             "POST /configuracoes      ajustes parciais em JSON\n"
              "POST /imagem              corpo = JPEG (Content-Type: image/jpeg), X-Segundos: 5\n\n"
              "estados:";
   for (int i = 0; i < n_states; i++) { t += ' '; t += state_names[i]; }
@@ -261,15 +308,22 @@ static void start_services() {
   }
   server.on("/", handle_root);
   server.on("/estado", handle_estado);
+  server.on("/configuracoes", handle_settings);
   server.on("/imagem", HTTP_POST, handle_image, handle_image_upload);
-  static const char *headers[] = {"X-Segundos"};
-  server.collectHeaders(headers, 1);
+  static const char *headers[] = {"X-Segundos", "Content-Type"};
+  server.collectHeaders(headers, 2);
   server.onNotFound([] { server.send(404, "text/plain", "nao encontrado\n"); });
   server.begin();
+  configTzTime(DISPLAY_TZ, "pool.ntp.org", "time.google.com");
   services_up = true;
 }
 
 void rede_set_image_handler(ShowImageFn fn) { image_fn = fn; }
+void rede_set_settings_handlers(GetSettingsFn get, ApplySettingsFn apply, GetTurnFn turn,
+                                GetFlagFn accel, GetFlagFn clock_visible) {
+  settings_get = get; settings_apply = apply; settings_turn = turn; settings_accel = accel;
+  settings_clock_visible = clock_visible;
+}
 
 void rede_loop() {
   NetEv e;
@@ -326,5 +380,6 @@ bool rede_begin(SetStateFn, GetStateFn, const char *const *, int) {
 void rede_loop() {}
 void rede_set_image_handler(ShowImageFn) {}
 void rede_set_alvo_getter(GetStateFn) {}
+void rede_set_settings_handlers(GetSettingsFn, ApplySettingsFn, GetTurnFn, GetFlagFn, GetFlagFn) {}
 
 #endif
