@@ -1,6 +1,6 @@
 ---
 name: agent-display
-description: Show your own working status (thinking/working, waiting for the user, success, error/confused, idle) on a physical ESP32 "robot eyes" display on the local network, if one is reachable. Use at the start of a session to check for the display, then on major task transitions (start working, ask the user something, finish, fail). Also use it to surface monitoring events (target down, new errors, target recovered) with the affected target's name. It can also show an image (chart, screenshot, photo) for a few seconds. Silently skip if the display is not reachable.
+description: Use when a physical ESP32 robot-eyes display should show agent status, monitoring events, or a temporary image, or when the user asks about its brightness, digital, analog, or hybrid clock screensaver, inactivity delay, screen rotation, accelerometer, or shake animation.
 ---
 
 # agent-display
@@ -99,8 +99,8 @@ curl -s -m 2 -X POST "http://<ip>/estado" -H 'Content-Type: application/json' \
 
 The display can show a picture for a few seconds instead of the eyes: a chart you generated, a
 screenshot of the result, a logo, a photo the user asked to see. It stays until the time runs out
-or until anything else replaces it (a new state, another image, a touch on the screen); then the
-eyes come back.
+or until anything else replaces it (a new state, another image, a touch on the screen). When it
+expires, the display resumes the eyes or shows the clock if the enabled screensaver is already due.
 
 - Use it only when the picture itself is useful to the user at that moment (they asked for it, or it
   sums up a result better than words). Never for decoration on every step, never in a loop.
@@ -126,7 +126,41 @@ Invoke-RestMethod -Method Post -Uri 'http://<ip>/imagem' -ContentType 'image/jpe
 Responses: 200 `{"ok":true,"imagem":"466x466","segundos":8.0}`; 400 `{"ok":false,"erro":"..."}`
 (not a baseline JPEG, empty body); 413 if larger than 512 KB.
 
-## 6. Commands
+## 6. Display settings
+
+Swipe down from the top to open **Ajustes** at **Brilho**. Swipe left to reach **Relógio** and **Rotação**, or right to go back. Start the swipe outside the brightness slider to change pages. **X** or 15 seconds without touch returns to the eyes and starts the separate clock screensaver timer.
+
+On **Relógio**, tap the current style to cycle through **Digital**, **Analógico**, and **Híbrido**.
+The hybrid face shows local time in red, the date in green, and agent state, Wi-Fi, and the current target in amber.
+
+The panel and API share persistent settings. Only change them when the user asks. Use `GET /configuracoes` to inspect them and `POST /configuracoes` with a JSON object containing only the fields to change.
+
+| Field | Accepted values | Default |
+|---|---|---|
+| `brilho` | Integer 1–100 (%) | 100 |
+| `relogio` | Boolean `true` / `false` | `false` |
+| `estilo_relogio` | `"digital"`, `"analogico"`, or `"hibrido"` | `"digital"` |
+| `inatividade_segundos` | Integer 1–3600: delay **before** the clock appears | 60 |
+| `rotacao` | Number 0, 90, 180, 270, or string `"auto"` | 0 |
+
+```bash
+base="${AGENT_DISPLAY_URL:-http://olhos.local}"
+curl -fsS -m 5 "$base/configuracoes"
+curl -fsS -m 5 -X POST "$base/configuracoes" -H 'Content-Type: application/json' \
+  -d '{"relogio":true,"estilo_relogio":"hibrido"}'
+```
+
+Both responses include the settings and read-only `rotacao_atual` (degrees), `rotacao_auto_disponivel`, `hora_sincronizada`, and `relogio_visivel`. Do not send those read-only fields back in a POST. Invalid fields or values return **400** and leave every setting unchanged. A **404** means the route isn't present in the installed firmware; **503** when enabling `"auto"` means use a manual angle.
+
+The clock uses the device's network-synchronized local time (Fortaleza by default). A tap or state command wakes the eyes, and monitoring alerts and temporary images take priority. In automatic rotation, a stable tilt changes the orientation; when the display lies flat, it keeps its last angle. Use a manual angle to lock it.
+
+### Testing the accelerometer
+
+- **Auto rotation:** with **Auto** selected, hold the display upright by its edges, rotate it a quarter turn, and hold it still for a second. `GET /configuracoes` reports the resolved `rotacao_atual`; `rotacao_auto_disponivel` by itself does not confirm that the display changed angle.
+- **Shake animation:** with the eyes or clock visible, shake the display firmly from side to side for about a second. The dizzy eyes and orbiting stars last 15 seconds. Picking up or repositioning the display should not trigger the effect. It works with manual rotation too, but does not interrupt alerts, temporary images, or the settings panel.
+- **USB diagnostics:** at 115200 baud, send `acel` and Enter to read X, Y, and Z in g. The serial log also reports a detected shake. The shake animation is triggered by physical movement, not by an HTTP command.
+
+## 7. Commands
 
 Preferred (stdlib Python, works on Windows/macOS/Linux; paths relative to this skill folder):
 
@@ -159,6 +193,7 @@ try { Invoke-RestMethod -Method Post -Uri 'http://<ip>/estado' -ContentType 'app
 | `POST /estado` with JSON `{"estado":"<name>","alvo":"<optional target>"}` | Set state (or monitoring event name) → 200 `{"ok":true,...}`, unknown → 400 `{"ok":false,"erro":"..."}` |
 | `GET /estado?set=<name>&alvo=<target>` | Same as POST (browser shortcut) |
 | `POST /imagem` with a JPEG body, `Content-Type: image/jpeg`, optional `X-Segundos: <n>` | Show the image for n seconds (default 5) or until another action |
+| `GET /configuracoes` / `POST /configuracoes` | Read / partially update persistent display settings (section 6) |
 
 No authentication; LAN only. If `olhos.local` does not resolve on the user's network, the user can
 set `AGENT_DISPLAY_URL=http://<ip-of-the-board>`. The device also advertises DNS-SD `_olhos._tcp`.

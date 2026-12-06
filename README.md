@@ -87,7 +87,8 @@ troca automática começa desligada: quem manda é o agente.
 
 Em qualquer modo:
 
-- **Toque na tela**: pula para o próximo estado
+- **Toque na tela**: pula para o próximo estado, ou volta do relógio para os olhos
+- **Deslize do topo para baixo**: abre os ajustes de brilho, relógio e orientação
 - **Serial (115200)**: digite o nome do estado (ou `1`..`8`), opcionalmente seguido do nome do
   alvo (`fora_do_ar api.exemplo.com`), ou `auto` (liga/desliga a troca automática) e Enter
 
@@ -104,8 +105,47 @@ do evento de monitoração (`monitoring.target.down`, `monitoring.errors.new`,
 | `POST /estado` | `{"estado":"processando"}` ou `{"estado":"fora_do_ar","alvo":"api.exemplo.com"}`, com `Content-Type: application/json` | 200 `{"ok":true,"estado":"...","alvo":"...","estados":[...]}` |
 | `GET /estado?set=feliz&alvo=x` | | Igual ao POST (atalho para o navegador) |
 | `POST /imagem` | JPEG no corpo, `Content-Type: image/jpeg`, cabeçalho opcional `X-Segundos: 8` | 200 `{"ok":true,"imagem":"466x466","segundos":8.0}` |
+| `GET /configuracoes` | | Ajustes atuais e diagnóstico de relógio e rotação |
+| `POST /configuracoes` | Objeto JSON com os campos a alterar | Ajustes após salvar; **400** se inválidos |
 
 Estado desconhecido → **400** `{"ok":false,"erro":"estado desconhecido: x"}`.
+
+### Ajustes do display
+
+Deslize do topo para baixo para abrir **Brilho**. Deslize para a esquerda para ir a **Relógio** e **Rotação**, ou para a direita para voltar uma página. Na página Brilho, arraste fora da barra para navegar. Na página Relógio, os botões `−30`, `−1`, `+1`, `+30` ajustam os segundos até o protetor aparecer.
+
+Toque no nome do mostrador para alternar entre **Digital**, **Analógico** e **Híbrido**.
+O Híbrido, inspirado em *De Volta para o Futuro*, mostra a hora em vermelho, a data em verde
+e o estado do agente, o Wi-Fi e o alvo atual em âmbar. Veja a [imagem comparativa](previews/mostradores.png)
+ou abra a [prévia com hora ao vivo](previews/mostradores.html) no navegador.
+
+O **X** ou 15 segundos sem tocar fecham os ajustes e retornam aos olhos. O tempo do protetor de tela começa a contar depois que o painel fecha. Os mesmos ajustes são acessíveis via API e persistem após reiniciar.
+
+```bash
+curl http://olhos.local/configuracoes
+curl -X POST http://olhos.local/configuracoes -H 'Content-Type: application/json' \
+  -d '{"relogio":true,"estilo_relogio":"hibrido"}'
+```
+
+| Campo | Valores | Padrão |
+|---|---|---|
+| `brilho` | 1–100% | 100 |
+| `relogio` | `true` / `false` | `false` |
+| `estilo_relogio` | `"digital"` (24 h), `"analogico"` (hora e minuto) ou `"hibrido"` (hora, data e status) | `"digital"` |
+| `inatividade_segundos` | 1–3600 s antes de o relógio aparecer | 60 |
+| `rotacao` | 0, 90, 180, 270 (graus) ou `"auto"` | 0 |
+
+As respostas também incluem `rotacao_atual`, `rotacao_auto_disponivel`, `hora_sincronizada` e `relogio_visivel` (somente leitura). Campos inválidos não alteram nenhum ajuste. Se o acelerômetro não responder ao ligar, o modo automático não pode ser selecionado pela tela e a API responde **503**; a rotação manual continua disponível. O modo automático espera a inclinação se estabilizar e mantém o ângulo com a tela deitada. Olhos, imagens, relógio, painel e toque giram juntos.
+
+O relógio aguarda a sincronização de horário pela rede (NTP). O fuso padrão é Fortaleza (UTC−3); pode ser alterado via `DISPLAY_TZ` no arquivo local `wifi_secrets.h` com um fuso POSIX. Toques e comandos de estado encerram a exibição do relógio. Imagens temporárias e alertas de monitoração têm prioridade.
+
+### Teste do acelerômetro
+
+Com os olhos ou o relógio visível, sacuda firmemente o display de um lado para o outro por cerca de um segundo. Pegar ou reposicionar a placa não deve disparar o efeito. Os olhos ficam tontos, com estrelas girando por 15 segundos, e depois a exibição normal volta. Funciona também com rotação manual e não interrompe alertas, imagens ou o painel de ajustes.
+
+Para conferir a leitura do sensor, envie `acel` e Enter no monitor serial a 115200 baud: o firmware imprime a aceleração dos três eixos em g. A serial também registra quando detecta uma sacudida.
+
+Os testes de lógica podem ser avaliados sem a placa: `g++ -std=c++17 -fsyntax-only tests/test_display_settings.cpp tests/test_accel_sample.cpp tests/test_shake_reaction.cpp`.
 
 ### Nome do alvo
 
@@ -118,7 +158,7 @@ um alvo por vez: o último enviado. Um novo estado sem `alvo` limpa o nome.
 
 `POST /imagem` mostra uma imagem no lugar dos olhos por `X-Segundos` segundos (0,5 a 120,
 padrão 5), ou até outra ação tomar o lugar: um novo estado, outra imagem ou um toque na tela.
-Depois os olhos voltam.
+Ao expirar, o display volta aos olhos ou exibe o relógio se o protetor estiver ligado e o tempo de inatividade já tiver passado.
 
 - Formato: JPEG **baseline** (não progressivo), até 512 KB. O ideal é 466x466.
 - Imagens maiores são reduzidas por 1/2, 1/4 ou 1/8 até preencher a tela redonda, e as bordas
@@ -243,6 +283,7 @@ src/teste_hw/main.cpp           teste de bancada da tela e do touch
 lib/waveshare_amoled/           inicialização da placa e driver da tela (código de terceiros)
 skills/agent-display/           skill para agentes de IA (SKILL.md + scripts)
 previews/monitoracao.html       preview no navegador das animações de monitoração
+previews/mostradores.html       preview no navegador das opções de mostrador
 ```
 
 ## Segurança
@@ -266,7 +307,8 @@ previews/monitoracao.html       preview no navegador das animações de monitora
 | `olhos.local` não resolve | Algumas redes (e Windows sem Bonjour, VPNs, redes de visitante) bloqueiam mDNS: use o IP da serial/tela |
 | Chamadas por `olhos.local` lentas (até ~3 s) | Resolver mDNS no Windows varia por chamada: use o IP (`AGENT_DISPLAY_URL=http://<ip>`) |
 | Erro de caminho longo no Windows ao compilar | Mantenha `core_dir` num caminho curto (ex.: `C:/pio`) |
-| Rosto de lado | Ajuste `ROTATION` em `src/olhos/main.cpp` |
+| Rosto de lado | Ajuste a rotação no painel de Ajustes ou em `POST /configuracoes` |
+| Relógio ainda não apareceu | Confira `hora_sincronizada` em `GET /configuracoes`, o tempo de inatividade e se há um alerta ativo |
 
 ## Créditos e licença
 

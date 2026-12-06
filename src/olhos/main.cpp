@@ -5,21 +5,24 @@
 // (~4 s e vai para ocioso); aceitam o nome do alvo, mostrado embaixo dos olhos.
 // - Rede (se wifi_secrets.h existir): http://olhos.local, ver rede.cpp
 // - Sem Wi-Fi configurado: passa sozinho pelos estados a cada 7 s
-// - Toque na tela: pula para o próximo estado
+// - Toque: próximo estado ou sai do relógio; deslize do topo: ajustes
 // - Serial (115200): nome do estado (ou 1..8), opcionalmente seguido do alvo,
-//   e Enter; "auto" liga/desliga a troca automática
+//   e Enter; "auto" liga/desliga a troca automática; "acel" lê o sensor em g
 //
 // Desenho: a tela é renderizada em faixas de STRIP linhas em buffers na RAM
 // interna (2 buffers: enquanto um vai por DMA, o outro é desenhado). As formas
 // são funções de distância (SDF), o que dá bordas suavizadas de graça.
 
 #include <Arduino.h>
+#include <Preferences.h>
 #include <math.h>
+#include <time.h>
 #include "board.h"
+#include "display_settings.h"
 #include "jpeg_decoder.h"
 #include "rede.h"
+#include "shake_reaction.h"
 
-#define ROTATION 0  // 0, 90, 180 ou 270: gire se o rosto ficar de lado
 #define STRIP 24    // linhas por faixa (par)
 #define N LCD_W
 #define AUTO_MS 7000
@@ -27,6 +30,18 @@
 static Board board;
 static SemaphoreHandle_t free_bufs;
 static uint16_t *bufs[2];
+static display::Settings settings;
+static Preferences prefs;
+static bool prefs_ready;
+static uint8_t active_turn = 0;
+static display::AutoRotate auto_rotate;
+static display::ShakeReaction shake_reaction;
+static bool accel_ready;
+static display::SettingsPanel settings_panel;
+static bool panel_dirty;
+static bool screen_clock;
+static int brightness_preview = 0;  // valor em arraste; zero significa sem prévia
+static uint32_t last_activity;
 
 static bool IRAM_ATTR on_done(esp_lcd_panel_io_handle_t, esp_lcd_panel_io_event_data_t *, void *) {
   BaseType_t w = pdFALSE;
@@ -37,26 +52,12 @@ static bool IRAM_ATTR on_done(esp_lcd_panel_io_handle_t, esp_lcd_panel_io_event_
 // ---------------------------------------------------------------- coordenadas
 // "lógico" = espaço onde o rosto é desenhado; "tela" = pixels do painel
 static inline void screen_to_logical(int sx, int sy, int &lx, int &ly) {
-#if ROTATION == 90
-  lx = sy; ly = N - 1 - sx;
-#elif ROTATION == 180
-  lx = N - 1 - sx; ly = N - 1 - sy;
-#elif ROTATION == 270
-  lx = N - 1 - sy; ly = sx;
-#else
-  lx = sx; ly = sy;
-#endif
+  const auto p = display::to_logical({sx, sy}, active_turn, N);
+  lx = p.x; ly = p.y;
 }
 static inline void logical_to_screen(int lx, int ly, int &sx, int &sy) {
-#if ROTATION == 90
-  sx = N - 1 - ly; sy = lx;
-#elif ROTATION == 180
-  sx = N - 1 - lx; sy = N - 1 - ly;
-#elif ROTATION == 270
-  sx = ly; sy = N - 1 - lx;
-#else
-  sx = lx; sy = ly;
-#endif
+  const auto p = display::to_screen({lx, ly}, active_turn, N);
+  sx = p.x; sy = p.y;
 }
 
 // pixel RGB565 com bytes trocados; combina pelo máximo de cada canal
@@ -362,6 +363,37 @@ static uint16_t *img_fb;  // N x N, RGB565 com bytes trocados, na PSRAM
 static bool img_active = false, img_drawn = false;
 static uint32_t img_until = 0;
 
+static void change_turn(uint8_t turn) {
+  if (turn == active_turn) return;
+  active_turn = turn;
+  img_drawn = false;
+  panel_dirty = true;
+  Serial.printf("Rotacao: %u graus\n", unsigned(turn) * 90);
+}
+
+static bool save_settings(const display::Settings &next) {
+  if (next == settings) return true;
+  const bool adjust_brightness = next.brightness != settings.brightness;
+  if (!prefs_ready || (adjust_brightness && !board_set_brightness(board, next.brightness))) return false;
+  if (prefs.putUInt("v1", display::pack(next)) != sizeof(uint32_t)) {
+    if (adjust_brightness) board_set_brightness(board, settings.brightness);
+    return false;
+  }
+  if (next.rotation != settings.rotation) {
+    if (next.rotation != display::Rotation::Auto) change_turn(static_cast<uint8_t>(next.rotation));
+    auto_rotate.reset(active_turn);
+  }
+  settings = next;
+  last_activity = millis();
+  panel_dirty = true;
+  return true;
+}
+
+static const display::Settings &get_settings() { return settings; }
+static uint8_t get_turn() { return active_turn; }
+static bool has_accel() { return accel_ready; }
+static bool clock_is_visible() { return screen_clock; }
+
 // nome do alvo (monitoração) mostrado embaixo dos olhos; só ASCII, a fonte não tem acentos
 static char alvo[41] = "";
 // "erro" é passageiro: guarda para onde voltar
@@ -475,7 +507,7 @@ static Color fx_ring_col, fx_text_col;
 static float fx_ring_alpha, fx_ring_sweep, fx_arrow, fx_arrow_y, fx_bang, fx_spark_t, fx_text_alpha;
 static bool fx_glitch;
 
-static void build_shapes() {
+static void build_shapes(float dizzy_t) {
   float blink = blink_ph >= 0 ? sinf(PI * blink_ph) : 0.f;
   float x_off = 0, y_off = 0, brow_pop = 0;
   Face f = cur;  // cópia: as animações de monitoração mexem por cima
@@ -536,6 +568,17 @@ static void build_shapes() {
   if (state == CONFUSED) {  // tremida ao entrar e a cada 3,2 s
     float p = fmodf(state_t, 3.2f);
     x_off = sinf(p * 38.f) * 11.f * expf(-p * 5.f);
+  }
+  if (dizzy_t >= 0.f) {
+    const float sway = sinf(dizzy_t * 5.3f);
+    x_off = 20.f * sway; y_off = 24.f + 8.f * cosf(dizzy_t * 5.3f);
+    f.w = 105.f; f.h = 137.f; f.r = 44.f;
+    f.scaleL = 0.97f + sway * 0.16f; f.scaleR = 0.97f - sway * 0.16f;
+    f.tilt = 18.f * sway; f.lid = 0.23f + 0.1f * cosf(dizzy_t * 7.f);
+    f.slant = -0.14f; f.happy = 0.f; f.brow = 0.9f;
+    f.angL = 0.26f; f.angR = -0.24f; f.liftL = f.liftR = 0.f;
+    p = 0.f; blink *= 0.5f;
+    draw_col = fx_text_col = mixc(C_AMBER, C_SPARK, 0.35f);
   }
 
   for (int i = 0; i < 2; i++) {
@@ -643,7 +686,16 @@ static void render_image() {
     xSemaphoreTake(free_bufs, portMAX_DELAY);
     uint16_t *buf = bufs[which];
     which ^= 1;
-    memcpy(buf, img_fb + y0 * N, N * rows * 2);  // PSRAM -> RAM interna (o DMA lê daqui)
+    if (active_turn == 0) {
+      memcpy(buf, img_fb + y0 * N, N * rows * 2);  // PSRAM -> RAM interna (o DMA lê daqui)
+    } else {
+      for (int y = y0; y < y0 + rows; ++y) {
+        for (int x = 0; x < N; ++x) {
+          const auto p = display::to_logical({x, y}, active_turn, N);
+          buf[(y - y0) * N + x] = img_fb[p.y * N + p.x];
+        }
+      }
+    }
     board_draw(board, 0, y0, N, y0 + rows, buf);
   }
 }
@@ -688,8 +740,10 @@ static bool show_image(const uint8_t *jpg, size_t len, float secs, String &msg) 
   free(tmp);
 
   img_active = true;
+  settings_panel.close();
+  last_activity = millis();
   img_drawn = false;
-  img_until = millis() + (uint32_t)(secs * 1000.f);
+  img_until = last_activity + (uint32_t)(secs * 1000.f);
   msg = String(w) + "x" + String(h);
   Serial.printf("imagem: %s por %.1f s\n", msg.c_str(), secs);
   return true;
@@ -781,8 +835,20 @@ static void draw_effects(uint16_t *buf, int y0, int rows) {
   }
 }
 
-static void render() {
-  build_shapes();
+static void render(float dizzy_t) {
+  build_shapes(dizzy_t);
+  struct Star { BrowShape a, b; float x, y, reach, alpha; } stars[4];
+  if (dizzy_t >= 0.f) {
+    for (int i = 0; i < 4; ++i) {
+      const float angle = dizzy_t * 4.3f + i * (PI / 2.f);
+      const float depth = sinf(angle);
+      const float x = N / 2.f + 132.f * cosf(angle), y = 102.f + 31.f * depth;
+      const float r = 13.f + 4.f * depth, th = 2.7f;
+      const float u = cosf(angle * 1.4f) * r, v = sinf(angle * 1.4f) * r;
+      stars[i] = {{x - u, y - v, x + u, y + v, th, 1}, {x - v, y + u, x + v, y - u, th, 1},
+                  x, y, r + th, 0.75f + 0.24f * depth};
+    }
+  }
   glitch_seed++;
   Color col = draw_col;
   for (int y0 = 0; y0 < LCD_H; y0 += STRIP) {
@@ -792,7 +858,7 @@ static void render() {
     which ^= 1;
     memset(buf, 0, N * rows * 2);
 
-    if (cur.ring > 0.01f) draw_ring(buf, y0, rows, ring_head, cur.ring, col);
+    if (dizzy_t < 0.f && cur.ring > 0.01f) draw_ring(buf, y0, rows, ring_head, cur.ring, col);
     if (fx_ring_alpha > 0.01f) draw_ring_arc(buf, y0, rows, fx_ring_sweep, fx_ring_alpha, fx_ring_col);
     if (state == ST_RECOVERED && state_t < 0.7f) draw_ring_arc(buf, y0, rows, 1.f, 0.35f, C_RED);
     for (int i = 0; i < 2; i++) {
@@ -807,12 +873,320 @@ static void render() {
                  [&b](float x, float y) { return brow_sdf(b, x, y); });
     }
     draw_effects(buf, y0, rows);
+    if (dizzy_t >= 0.f) for (const Star &s : stars)
+      draw_sdf(buf, y0, rows, s.x - s.reach, s.y - s.reach, s.x + s.reach, s.y + s.reach, C_SPARK, s.alpha,
+               [&s](float x, float y) { return fminf(brow_sdf(s.a, x, y), brow_sdf(s.b, x, y)); });
     draw_alvo(buf, y0, rows, fx_text_col, fx_text_alpha);
     if (net_ui > 0.01f) draw_net(buf, y0, rows);
     if (fx_glitch) glitch_strip(buf, y0, rows);
     board_draw(board, 0, y0, N, y0 + rows, buf);
   }
 }
+
+// Painel e relógio usam o mesmo espaço lógico dos olhos e do toque.
+static void box(uint16_t *buf, int y0, int rows, int x, int y, int w, int h, Color c) {
+  const auto a = display::to_screen({x, y}, active_turn, N);
+  const auto b = display::to_screen({x + w - 1, y + h - 1}, active_turn, N);
+  const int left = min(a.x, b.x), right = max(a.x, b.x);
+  uint16_t pixel = 0;
+  blend_max(&pixel, c.r, c.g, c.b);
+  for (int row = max(y0, min(a.y, b.y)); row <= min(y0 + rows - 1, max(a.y, b.y)); ++row) {
+    uint16_t *p = buf + (row - y0) * N + left;
+    for (int col = left; col <= right; ++col) *p++ = pixel;
+  }
+}
+
+static const Color UI_BG = {25, 37, 56}, UI_TEXT = {218, 234, 249}, UI_ACTIVE = {16, 106, 131},
+                   UI_DIM = {115, 145, 172};
+struct PanelRect {
+  int x, y, w, h;
+  bool contains(display::Point p) const { return p.x >= x && p.x < x + w && p.y >= y && p.y < y + h; }
+};
+static constexpr int SLIDER_LEFT = 95, SLIDER_RIGHT = 371, SLIDER_Y = 240;
+static constexpr PanelRect CLOSE_BUTTON{333, 78, 52, 44}, SLIDER_TOUCH{83, 217, 301, 53};
+static constexpr PanelRect CLOCK_POWER{76, 145, 151, 54}, CLOCK_STYLE{239, 145, 151, 54};
+static constexpr PanelRect clock_step(int i) { return {75 + i * 82, 264, 70, 48}; }
+static constexpr PanelRect rotation_button(int i) {
+  return i < 4 ? PanelRect{105 + (i % 2) * 134, 145 + (i / 2) * 62, 121, 49}
+               : PanelRect{105, 273, 255, 47};
+}
+static const char *const ROTATION_LABELS[] = {"0", "90", "180", "270", "AUTO"};
+static const char *const CLOCK_STYLE_LABELS[] = {"DIGITAL", "ANALOGICO", "HIBRIDO"};
+
+static void draw_settings_panel(uint16_t *buf, int y0, int rows) {
+  auto text = [&](const char *s, int x, int y, int scale, Color c = UI_TEXT) {
+    draw_text(buf, y0, rows, s, x, y, scale, N, c, 1.f);
+  };
+  auto rect = [&](int x, int y, int w, int h, Color c) { box(buf, y0, rows, x, y, w, h, c); };
+  auto button = [&](const char *s, PanelRect b, bool chosen = false, Color ink = UI_TEXT) {
+    rect(b.x, b.y, b.w, b.h, chosen ? UI_ACTIVE : UI_BG);
+    text(s, b.x + b.w / 2, b.y + (b.h - 14) / 2, 2, ink);
+  };
+  char line[28];
+  const auto page = settings_panel.page();
+  text("AJUSTES", 233, 61, 2, UI_DIM);
+  button("X", CLOSE_BUTTON);
+  switch (page) {
+    case display::SettingsPage::Brightness: {
+      text("BRILHO", 233, 91, 4);
+      const int value = brightness_preview ? brightness_preview : settings.brightness;
+      snprintf(line, sizeof(line), "%d%%", value);
+      text(line, 233, 145, 8);
+      const int grip = SLIDER_LEFT + (value - 1) * (SLIDER_RIGHT - SLIDER_LEFT) / 99;
+      rect(SLIDER_LEFT, SLIDER_Y, SLIDER_RIGHT - SLIDER_LEFT + 1, 10, UI_BG);
+      rect(SLIDER_LEFT, SLIDER_Y, grip - SLIDER_LEFT + 1, 10, UI_ACTIVE);
+      rect(grip - 7, SLIDER_Y - 9, 15, 28, UI_TEXT);
+      text("ARRASTE A BARRA", 233, 283, 2, UI_DIM);
+      break;
+    }
+    case display::SettingsPage::Clock: {
+      text("RELOGIO", 233, 91, 4);
+      button(settings.clock ? "LIGADO" : "DESLIGADO", CLOCK_POWER, settings.clock);
+      button(CLOCK_STYLE_LABELS[int(settings.clock_style)], CLOCK_STYLE, true);
+      snprintf(line, sizeof(line), "%d S PARA ATIVAR", settings.idle_seconds);
+      text(line, 233, 225, 3);
+      const char *steps[] = {"-30", "-1", "+1", "+30"};
+      for (int i = 0; i < 4; ++i) button(steps[i], clock_step(i));
+      break;
+    }
+    case display::SettingsPage::Rotation:
+      text("ROTACAO", 233, 91, 4);
+      for (int i = 0; i < 5; ++i)
+        button(ROTATION_LABELS[i], rotation_button(i), int(settings.rotation) == i, i < 4 || accel_ready ? UI_TEXT : UI_DIM);
+      if (!accel_ready) text("AUTO INDISPONIVEL", 233, 329, 2, UI_DIM);
+      break;
+  }
+  for (int i = 0; i < 3; ++i)
+    rect(203 + i * 22, 360, 16, 5, int(page) == i ? UI_TEXT : UI_BG);
+  text("DESLIZE PARA OS LADOS", 233, 381, 2, UI_DIM);
+}
+
+static constexpr int DIAL_RADIUS = 148;
+static void draw_analog_clock(uint16_t *buf, int y0, int rows, int cx, int cy, const struct tm &local) {
+  const Color tick = {83, 112, 141};
+  const Color hour = {203, 223, 239};
+  const Color minute = {121, 179, 221};
+  auto bar = [&](float turns, float start, float end, float thick, Color color) {
+    const float angle = turns * 6.283185307f;
+    const float dx = sinf(angle), dy = -cosf(angle);
+    const BrowShape mark{cx + dx * start, cy + dy * start, cx + dx * end, cy + dy * end, thick, 1.f};
+    draw_sdf(buf, y0, rows, fminf(mark.ax, mark.bx) - thick, fminf(mark.ay, mark.by) - thick,
+             fmaxf(mark.ax, mark.bx) + thick, fmaxf(mark.ay, mark.by) + thick, color, 1.f,
+             [&](float x, float y) { return brow_sdf(mark, x, y); });
+  };
+  for (int i = 0; i < 12; ++i) {
+    const bool cardinal = i % 3 == 0;
+    bar(i / 12.f, DIAL_RADIUS - (cardinal ? 15 : 8), DIAL_RADIUS, cardinal ? 3.5f : 2.f, tick);
+  }
+  bar((local.tm_hour % 12 + local.tm_min / 60.f) / 12.f, -8, 82, 5.f, hour);
+  bar(local.tm_min / 60.f, -10, 119, 3.f, minute);
+  draw_sdf(buf, y0, rows, cx - 8, cy - 8, cx + 8, cy + 8, hour, 1.f,
+           [&](float x, float y) { return hypotf(x - cx, y - cy) - 7; });
+}
+
+// Glifos de sete segmentos nas mesmas proporções da prévia do mostrador híbrido.
+static void draw_led_digits(uint16_t *buf, int y0, int rows, const char *value,
+                            float cx, int top, float scale, Color lit) {
+  static constexpr uint8_t masks[] = {63, 6, 91, 79, 102, 109, 125, 7, 127, 111};
+  static constexpr display::Point segments[] = {{5, 0}, {25, 5}, {25, 29}, {5, 49},
+                                                {0, 29}, {0, 5}, {5, 24}};
+  auto stride = [](char c) { return c >= '0' && c <= '9' ? 36 : 18; };
+  int width = 0;
+  for (const char *c = value; *c; ++c) width += stride(*c);
+  float left = cx - width * scale / 2;
+  const Color dim{lit.r / 14, lit.g / 14, lit.b / 14};
+  const float tip = 2.5f * scale, half_length = 9.5f * scale;
+  for (const char *c = value; *c; ++c) {
+    if (*c >= '0' && *c <= '9') {
+      for (int i = 0; i < 7; ++i) {
+        const bool horizontal = i == 0 || i == 3 || i == 6;
+        const float hw = horizontal ? half_length : tip;
+        const float hh = horizontal ? tip : half_length;
+        const float x = left + segments[i].x * scale + hw, y = top + segments[i].y * scale + hh;
+        const Color ink = (masks[*c - '0'] & (1 << i)) ? lit : dim;
+        draw_sdf(buf, y0, rows, x - hw, y - hh, x + hw, y + hh, ink, 1.f, [=](float px, float py) {
+          const float u = fabsf(horizontal ? px - x : py - y);
+          const float v = fabsf(horizontal ? py - y : px - x);
+          return fmaxf(v - tip, (u + 1.2f * v - half_length) * 0.64f);
+        });
+      }
+    } else if (*c == ':') {
+      for (int offset : {18, 36}) {
+        const float x = left + 9 * scale, y = top + offset * scale, r = 2.6f * scale;
+        draw_sdf(buf, y0, rows, x - r, y - r, x + r, y + r, lit, 1.f,
+                 [=](float px, float py) { return hypotf(px - x, py - y) - r; });
+      }
+    } else if (*c == '/') {
+      const BrowShape mark{left + 4 * scale, top + 39 * scale,
+                           left + 13 * scale, top + 14 * scale, 1.5f * scale, 1.f};
+      draw_sdf(buf, y0, rows, mark.ax - mark.th, mark.by - mark.th,
+               mark.bx + mark.th, mark.ay + mark.th, lit, 0.65f,
+               [&](float x, float y) { return brow_sdf(mark, x, y); });
+    }
+    left += stride(*c) * scale;
+  }
+}
+
+static void draw_hybrid_clock(uint16_t *buf, int y0, int rows, int dx, int dy,
+                              const char *time, const char *date, RedeStatus net) {
+  constexpr Color red{255, 97, 81}, green{127, 243, 151}, amber{255, 206, 115}, label{197, 182, 158};
+  auto text = [&](const char *value, int x, int top, int scale, Color color, int width = N) {
+    draw_text(buf, y0, rows, value, x + dx, top + dy, scale, width, color, 1.f);
+  };
+  auto frame = [&](int left, int top, int w, int h, Color color) {
+    const EyeShape shape{left + dx + w / 2.f, top + dy + h / 2.f, w / 2.f, h / 2.f, 8.f};
+    draw_sdf(buf, y0, rows, left + dx, top + dy, left + dx + w, top + dy + h, color, 0.3f,
+             [&](float x, float y) { return fabsf(eye_sdf(shape, x, y)) - 0.65f; });
+    box(buf, y0, rows, left + dx + 10, top + dy, 20, 1, {color.r * 0.65f, color.g * 0.65f, color.b * 0.65f});
+  };
+  for (int i = 0; i < 60; ++i) {
+    const bool major = i % 5 == 0;
+    const float angle = i * (6.283185307f / 60);
+    const float x = N / 2 + dx + sinf(angle) * 211, y = N / 2 + dy - cosf(angle) * 211;
+    const float r = major ? 2.f : 1.f;
+    draw_sdf(buf, y0, rows, x - r, y - r, x + r, y + r, label, major ? 0.45f : 0.18f,
+             [=](float px, float py) { return hypotf(px - x, py - y) - r; });
+  }
+  text("TEMPO PRESENTE", N / 2, 89, 2, label);
+  frame(75, 116, 316, 102, red);
+  draw_led_digits(buf, y0, rows, time, N / 2 + dx, 130 + dy, 1.4f, red);
+  draw_led_digits(buf, y0, rows, date, N / 2 + dx, 234 + dy, 0.69f, green);
+
+  static const char *const agent_labels[NSTATES] = {
+    "OCIOSO", "AGUARDA", "OCUPADO", "FELIZ", "CONFUSO", "FORA", "ERRO", "OK"
+  };
+  static const char *const network_labels[] = {"DESLIG.", "CONECTA", "ONLINE", "OFFLINE"};
+  char target[8];
+  if (!alvo[0]) strcpy(target, "--");
+  else if (strlen(alvo) > sizeof(target) - 1) snprintf(target, sizeof(target), "%.5s..", alvo);
+  else strcpy(target, alvo);
+  const char *titles[] = {"AGENTE", "WI-FI", "ALVO"};
+  const char *values[] = {agent_labels[state], network_labels[net], target};
+  for (int i = 0; i < 3; ++i) {
+    const int x = 81 + i * 103;
+    frame(x, 294, 98, 58, amber);
+    text(titles[i], x + 49, 302, 2, label, 90);
+    text(values[i], x + 49, 325, 2, amber, 90);
+  }
+}
+
+static void render_overlay(bool panel, time_t epoch) {
+  char time_text[6] = "", date_text[11] = "";
+  int phase = 0;
+  struct tm local{};
+  const auto net = rede_status();
+  if (!panel) {
+    localtime_r(&epoch, &local);
+    strftime(time_text, sizeof(time_text), "%H:%M", &local);
+    if (settings.clock_style == display::ClockStyle::Hybrid)
+      strftime(date_text, sizeof(date_text), "%d/%m/%Y", &local);
+    phase = local.tm_min % 4;
+  }
+  for (int y0 = 0; y0 < LCD_H; y0 += STRIP) {
+    const int rows = min(STRIP, LCD_H - y0);
+    xSemaphoreTake(free_bufs, portMAX_DELAY);
+    uint16_t *buf = bufs[which];
+    which ^= 1;
+    memset(buf, 0, N * rows * 2);
+    if (panel) {
+      draw_settings_panel(buf, y0, rows);
+    } else {
+      // Reposition slightly to avoid keeping the same OLED pixels lit all night.
+      const int shift_x[] = {-7, 7, 7, -7}, shift_y[] = {-5, -5, 5, 5};
+      const int dx = shift_x[phase], dy = shift_y[phase];
+      switch (settings.clock_style) {
+        case display::ClockStyle::Digital:
+          draw_text(buf, y0, rows, time_text, N / 2.f + dx, 193 + dy, 11, N, UI_DIM, 1.f);
+          break;
+        case display::ClockStyle::Analog:
+          draw_analog_clock(buf, y0, rows, N / 2 + dx, N / 2 + dy, local);
+          break;
+        case display::ClockStyle::Hybrid:
+          draw_hybrid_clock(buf, y0, rows, dx, dy, time_text, date_text, net);
+          break;
+      }
+    }
+    board_draw(board, 0, y0, N, y0 + rows, buf);
+  }
+}
+
+static void panel_tap(display::Point p) {
+  if (CLOSE_BUTTON.contains(p)) { settings_panel.close(); return; }
+  display::Settings next = settings;
+  switch (settings_panel.page()) {
+    case display::SettingsPage::Brightness:
+      break;  // the slider handles its own drag and release
+    case display::SettingsPage::Clock:
+      if (CLOCK_POWER.contains(p)) next.clock = !next.clock;
+      if (CLOCK_STYLE.contains(p))
+        next.clock_style = display::next_clock_style(next.clock_style);
+      for (int i = 0; i < 4; ++i) {
+        if (clock_step(i).contains(p)) {
+          const int steps[] = {-30, -1, 1, 30};
+          next.idle_seconds = constrain(next.idle_seconds + steps[i], display::min_idle, display::max_idle);
+        }
+      }
+      break;
+    case display::SettingsPage::Rotation:
+      for (int i = 0; i < 5; ++i)
+        if (rotation_button(i).contains(p) && (i < 4 || accel_ready))
+          next.rotation = static_cast<display::Rotation>(i);
+      break;
+  }
+  if (!save_settings(next)) Serial.println("Falha ao salvar ajustes");
+}
+
+static void handle_touch(bool touching, display::Point raw, bool screen_clock) {
+  static bool was_touching, moved, dismiss_only, started_in_panel, sliding;
+  static display::Point start, last;
+  static uint8_t gesture_turn;
+  if (touching || was_touching) {
+    last_activity = millis();
+    settings_panel.interact(last_activity);
+  }
+  if (touching) {
+    if (!was_touching) {
+      gesture_turn = active_turn;
+      start = display::to_logical(raw, gesture_turn, N);
+      dismiss_only = screen_clock || img_active;
+      if (img_active) img_active = false;
+      started_in_panel = settings_panel.is_open();
+      sliding = started_in_panel && settings_panel.page() == display::SettingsPage::Brightness && SLIDER_TOUCH.contains(start);
+      moved = false;
+    }
+    last = display::to_logical(raw, gesture_turn, N);
+    moved |= display::magnitude(last.x - start.x) > 18 || display::magnitude(last.y - start.y) > 18;
+    if (sliding && settings_panel.is_open()) {
+      const int value = 1 + (constrain(last.x, SLIDER_LEFT, SLIDER_RIGHT) - SLIDER_LEFT) *
+                            99 / (SLIDER_RIGHT - SLIDER_LEFT);
+      if (brightness_preview != value && board_set_brightness(board, value)) {
+        brightness_preview = value;
+        panel_dirty = true;
+      }
+    }
+  } else if (was_touching) {
+    if (sliding) {
+      if (brightness_preview) {
+        auto next = settings;
+        next.brightness = brightness_preview;
+        brightness_preview = 0;
+        if (!settings_panel.is_open() || !save_settings(next)) board_set_brightness(board, settings.brightness);
+        panel_dirty = true;
+      }
+    } else if (started_in_panel && settings_panel.is_open()) {
+      if (settings_panel.swipe(start, last)) panel_dirty = true;
+      else if (!moved) panel_tap(last);
+    } else if (display::is_panel_swipe(start, last, N) && !started_in_panel) {
+      settings_panel.open(last_activity);
+      panel_dirty = true;
+    } else if (!started_in_panel && !dismiss_only && !moved) {
+      set_state((State)((state + 1) % NSTATES));
+    }
+  }
+  was_touching = touching;
+}
+
+static bool alert_active() { return state == ST_DOWN || state == ST_ERROR || state == ST_RECOVERED; }
 
 // ---------------------------------------------------------------- comandos
 // Mesmo vocabulário para serial e rede: nome do estado, 1..8, nome de evento de
@@ -852,10 +1226,19 @@ static void handle_serial() {
   while (Serial.available()) {
     char ch = Serial.read();
     if (ch != '\n' && ch != '\r') { line += ch; continue; }
+    line.trim();
     if (line.length()) {
-      bool ok;
-      String msg = run_command(line, ok);
-      if (!ok || msg.startsWith("troca")) Serial.println(msg);
+      if (line == "acel") {
+        float x, y, z;
+        if (board_read_accel(x, y, z))
+          Serial.printf("Acelerometro: x=%+.3f g y=%+.3f g z=%+.3f g | total=%.3f g\n", x, y, z, sqrtf(x*x + y*y + z*z));
+        else Serial.println("Acelerometro: sem leitura I2C");
+      } else {
+        bool ok;
+        String msg = run_command(line, ok);
+        if (ok) last_activity = millis();
+        if (!ok || msg.startsWith("troca")) Serial.println(msg);
+      }
     }
     line = "";
   }
@@ -865,7 +1248,11 @@ static void handle_serial() {
 static bool net_set_state(const String &name, const String &alvo_arg, String &msg) {
   bool ok;
   msg = run_command(name, ok, alvo_arg);
-  if (ok) auto_cycle = false;  // a partir do primeiro comando, quem manda é o agente
+  if (ok) {
+    auto_cycle = false;  // a partir do primeiro comando, quem manda é o agente
+    last_activity = millis();
+    if (alert_active()) settings_panel.close();
+  }
   return ok;
 }
 static const char *net_get_state() { return STATE_NAMES[state]; }
@@ -885,21 +1272,35 @@ void setup() {
   board_lcd_init(board, on_done, N * STRIP * 2);
   Serial.printf("Tela: %s | Touch: %s\n", board.is_sh8601 ? "SH8601" : "CO5300",
                 board_touch_init() ? "OK" : "nao respondeu");
+  accel_ready = board_accel_init();
+  Serial.printf("Acelerometro QMI8658: %s\n", accel_ready ? "OK" : "nao respondeu");
+  prefs_ready = prefs.begin("display", false);
+  if (prefs_ready && prefs.isKey("v1")) settings = display::unpack(prefs.getUInt("v1"));
+  if (settings.brightness != 100 && !board_set_brightness(board, settings.brightness))
+    Serial.println("Falha ao restaurar brilho");
+  if (settings.rotation != display::Rotation::Auto) change_turn(static_cast<uint8_t>(settings.rotation));
+  auto_rotate.reset(active_turn);
   Serial.println("Comandos: ocioso | aguardando | processando | feliz | confuso | fora_do_ar | erro |"
-                 " recuperado | 1..8 | auto  (opcional: nome do alvo depois do estado)");
+                 " recuperado | 1..8 | auto | acel  (opcional: nome do alvo depois do estado)");
 
   // com Wi-Fi configurado a troca automática começa desligada: o agente comanda
   auto_cycle = !rede_begin(net_set_state, net_get_state, STATE_NAMES, NSTATES);
   rede_set_image_handler(show_image);
   rede_set_alvo_getter(net_get_alvo);
+  rede_set_settings_handlers(get_settings, save_settings, get_turn, has_accel, clock_is_visible);
 
   cur = target_for(IDLE);
   set_state(IDLE);
+  last_activity = millis();
 }
 
 void loop() {
   static uint32_t last_us = micros();
-  static bool was_touching = false;
+  static uint32_t last_sample = 0;
+  static time_t drawn_minute = 0;
+  static uint8_t clock_turn = 0;
+  static uint32_t clock_state = 0;
+  static RedeStatus clock_net = REDE_DESLIGADA;
   static uint32_t fps_t0 = millis();
   static int frames = 0;
 
@@ -907,30 +1308,64 @@ void loop() {
   float dt = fminf((now - last_us) / 1e6f, 0.1f);
   last_us = now;
 
-  uint16_t tx, ty;
-  bool touching = board_read_touch(&tx, &ty);
-  if (touching && !was_touching) {
-    if (img_active) img_active = false;  // toque tira a imagem
-    else set_state((State)((state + 1) % NSTATES));  // passa também pelos de monitoração
-  }
-  was_touching = touching;
+  uint16_t tx = 0, ty = 0;
+  const bool touching = board_read_touch(&tx, &ty);
+  handle_touch(touching, {tx, ty}, screen_clock);
 
   handle_serial();
   rede_loop();
   update_net(dt);
-  if (auto_cycle && millis() - last_change > AUTO_MS) set_state((State)((state + 1) % NSTATES));
-
-  if (img_active && (int32_t)(millis() - img_until) >= 0) img_active = false;
+  const uint32_t now_ms = millis();
+  if (img_active && int32_t(now_ms - img_until) >= 0) img_active = false;
+  // Start the screensaver's own idle period only after returning to the eyes.
+  if (!touching && settings_panel.expire(now_ms)) last_activity = now_ms;
+  const bool panel_open = settings_panel.is_open();
+  const bool blocks_shake = touching || panel_open || img_active || alert_active();
+  if (blocks_shake) shake_reaction.cancel();
+  if (accel_ready && now_ms - last_sample >= 25) {
+    last_sample = now_ms;
+    float x, y, z;
+    if (!board_read_accel(x, y, z)) {
+      auto_rotate.reset(active_turn);
+      shake_reaction.reset_motion();
+    } else {
+      if (!blocks_shake && shake_reaction.sample(x, y, z, now_ms))
+        Serial.println("Acelerometro: sacudida detectada");
+      if (settings.rotation == display::Rotation::Auto) {
+        if (touching || shake_reaction.active(now_ms)) auto_rotate.reset(active_turn);
+        else change_turn(auto_rotate.sample(x, y, z, now_ms));
+      }
+    }
+  }
+  const bool dizzy = shake_reaction.active(now_ms);
+  if (auto_cycle && !panel_open && !screen_clock && !img_active && !dizzy && now_ms - last_change > AUTO_MS)
+    set_state((State)((state + 1) % NSTATES));
 
   update(dt);
-  if (!img_active) {
-    render();
-  } else if (!img_drawn) {  // imagem parada: desenha uma vez e só espera
-    render_image();
-    img_drawn = true;
+  const time_t epoch = time(nullptr);
+  const bool clock_visible = display::clock_due(settings, last_activity, now_ms,
+        touching || img_active || panel_open || alert_active() || dizzy, epoch >= 1704067200);
+  if (img_active) {
+    if (!img_drawn) { render_image(); img_drawn = true; }
+    else delay(10);
+  } else if (panel_open) {
+    if (panel_dirty) { render_overlay(true, 0); panel_dirty = false; }
+    else delay(10);
+  } else if (clock_visible) {
+    const auto net = rede_status();
+    const bool hybrid_changed = settings.clock_style == display::ClockStyle::Hybrid &&
+                                (clock_state != state_serial || clock_net != net);
+    if (!screen_clock || drawn_minute != epoch / 60 || clock_turn != active_turn || hybrid_changed) {
+      render_overlay(false, epoch);
+      drawn_minute = epoch / 60;
+      clock_turn = active_turn;
+      clock_state = state_serial;
+      clock_net = net;
+    } else delay(10);
   } else {
-    delay(5);
+    render(dizzy ? shake_reaction.elapsed(now_ms) / 1000.f : -1.f);
   }
+  screen_clock = clock_visible;
 
   frames++;
   if (millis() - fps_t0 >= 30000) {
