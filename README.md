@@ -112,12 +112,17 @@ Estado desconhecido → **400** `{"ok":false,"erro":"estado desconhecido: x"}`.
 
 ### Ajustes do display
 
-Deslize do topo para baixo para abrir **Brilho**. Deslize para a esquerda para ir a **Relógio** e **Rotação**, ou para a direita para voltar uma página. Na página Brilho, arraste fora da barra para navegar. Na página Relógio, os botões `−30`, `−1`, `+1`, `+30` ajustam os segundos até o protetor aparecer.
+Deslize do topo para baixo para abrir **Brilho**. Deslize para a esquerda para ir a **Relógio**, **Rotação** e **Bateria**, ou para a direita para voltar uma página. Na página Brilho, arraste fora da barra para navegar. Na página Relógio, os botões `−30`, `−1`, `+1`, `+30` ajustam os segundos até o protetor aparecer.
 
 Toque no nome do mostrador para alternar entre **Digital**, **Analógico** e **Híbrido**.
 O Híbrido, inspirado em *De Volta para o Futuro*, mostra a hora em vermelho, a data em verde
-e o estado do agente, o Wi-Fi e o alvo atual em âmbar. Veja a [imagem comparativa](previews/mostradores.png)
+o estado do agente e o Wi-Fi em âmbar e a carga da bateria (vermelho abaixo de 10%, laranja
+abaixo de 40%, verde a partir daí). Veja a [imagem comparativa](previews/mostradores.png)
 ou abra a [prévia com hora ao vivo](previews/mostradores.html) no navegador.
+
+A página **Bateria** mostra a carga estimada pela tensão, a temperatura do chip e se há um
+computador ligado no USB. A placa não liga o carregador a nenhum pino, então um carregador de
+tomada não é detectado; carregando (ou sem bateria, no USB) a porcentagem aparece alta.
 
 O **X** ou 15 segundos sem tocar fecham os ajustes e retornam aos olhos. O tempo do protetor de tela começa a contar depois que o painel fecha. Os mesmos ajustes são acessíveis via API e persistem após reiniciar.
 
@@ -143,7 +148,7 @@ O relógio aguarda a sincronização de horário pela rede (NTP). O fuso padrão
 
 Com os olhos ou o relógio visível, sacuda firmemente o display de um lado para o outro por cerca de um segundo. Pegar ou reposicionar a placa não deve disparar o efeito. Os olhos ficam tontos, com estrelas girando por 15 segundos, e depois a exibição normal volta. Funciona também com rotação manual e não interrompe alertas, imagens ou o painel de ajustes.
 
-Para conferir a leitura do sensor, envie `acel` e Enter no monitor serial a 115200 baud: o firmware imprime a aceleração dos três eixos em g. A serial também registra quando detecta uma sacudida.
+Para conferir a leitura do sensor, envie `acel` e Enter no monitor serial a 115200 baud: o firmware imprime a aceleração dos três eixos em g. O comando `bateria` imprime a tensão, a carga estimada, o USB e a temperatura do chip. A serial também registra quando detecta uma sacudida.
 
 Os testes de lógica podem ser avaliados sem a placa: `g++ -std=c++17 -fsyntax-only tests/test_display_settings.cpp tests/test_accel_sample.cpp tests/test_shake_reaction.cpp`.
 

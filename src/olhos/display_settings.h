@@ -139,7 +139,20 @@ constexpr bool is_panel_swipe(Point from, Point to, int size) {
   return from.y <= size / 4 && dy >= size / 6 && dy > magnitude(to.x - from.x) * 2;
 }
 
-enum class SettingsPage : uint8_t { Brightness, Clock, Rotation };
+// Carga aproximada de uma célula LiPo pela tensão (mV); -1 = sem bateria.
+constexpr int battery_percent(int mv) {
+  constexpr int curve[][2] = {{3300, 0},  {3600, 5},  {3700, 15}, {3750, 30}, {3800, 45},
+                              {3900, 65}, {4000, 80}, {4100, 92}, {4150, 100}};
+  if (mv < 2500) return -1;
+  if (mv <= curve[0][0]) return 0;
+  for (int i = 1; i < 9; ++i)
+    if (mv <= curve[i][0])
+      return curve[i - 1][1] + (mv - curve[i - 1][0]) * (curve[i][1] - curve[i - 1][1]) /
+                                   (curve[i][0] - curve[i - 1][0]);
+  return 100;
+}
+
+enum class SettingsPage : uint8_t { Brightness, Clock, Rotation, Battery };
 
 class SettingsPanel {
   bool opened = false;
@@ -157,7 +170,7 @@ class SettingsPanel {
     const int dx = to.x - from.x, dy = to.y - from.y;
     if (!opened || magnitude(dx) < 60 || 2 * magnitude(dx) <= 3 * magnitude(dy)) return false;
     const int next = int(current) + (dx < 0 ? 1 : -1);
-    if (next < int(SettingsPage::Brightness) || next > int(SettingsPage::Rotation)) return false;
+    if (next < int(SettingsPage::Brightness) || next > int(SettingsPage::Battery)) return false;
     current = static_cast<SettingsPage>(next);
     return true;
   }
