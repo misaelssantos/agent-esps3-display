@@ -42,6 +42,8 @@ static bool panel_dirty;
 static bool screen_clock;
 static int brightness_preview = 0;  // valor em arraste; zero significa sem prévia
 static uint32_t last_activity;
+static int battery_mv, battery_pct = -1, chip_temp;
+static bool usb_host;
 
 static bool IRAM_ATTR on_done(esp_lcd_panel_io_handle_t, esp_lcd_panel_io_event_data_t *, void *) {
   BaseType_t w = pdFALSE;
@@ -896,6 +898,27 @@ static void box(uint16_t *buf, int y0, int rows, int x, int y, int w, int h, Col
   }
 }
 
+// A placa não liga o carregador nem os 5 V do USB a nenhum GPIO: só dá para
+// detectar energia vinda de um computador (pacotes USB), não de um carregador.
+static void read_power() {
+  battery_mv = board_battery_mv();
+  battery_pct = display::battery_percent(battery_mv);
+  usb_host = Serial.isPlugged();
+  chip_temp = int(lroundf(temperatureRead()));
+}
+
+static Color battery_color(int pct) {
+  if (pct < 0) return {115, 145, 172};
+  if (pct < 10) return {255, 55, 55};
+  if (pct < 40) return {255, 140, 30};
+  return {70, 255, 110};
+}
+
+static void battery_text(char *out, size_t size) {
+  if (battery_pct < 0) snprintf(out, size, "--");
+  else snprintf(out, size, "%d%%", battery_pct);
+}
+
 static const Color UI_BG = {25, 37, 56}, UI_TEXT = {218, 234, 249}, UI_ACTIVE = {16, 106, 131},
                    UI_DIM = {115, 145, 172};
 struct PanelRect {
@@ -955,9 +978,21 @@ static void draw_settings_panel(uint16_t *buf, int y0, int rows) {
         button(ROTATION_LABELS[i], rotation_button(i), int(settings.rotation) == i, i < 4 || accel_ready ? UI_TEXT : UI_DIM);
       if (!accel_ready) text("AUTO INDISPONIVEL", 233, 329, 2, UI_DIM);
       break;
+    case display::SettingsPage::Battery:
+      text("BATERIA", 233, 91, 4);
+      battery_text(line, sizeof(line));
+      text(line, 233, 138, 8, battery_color(battery_pct));
+      if (battery_pct < 0) snprintf(line, sizeof(line), "SEM BATERIA");
+      else snprintf(line, sizeof(line), "%d.%02d V", battery_mv / 1000, battery_mv % 1000 / 10);
+      text(line, 233, 208, 2, UI_DIM);
+      text(usb_host ? "ENERGIA: USB (PC)" : "USB (PC): NAO", 233, 244, 3);
+      if (!usb_host) text("CARREGADOR NAO E DETECTADO", 233, 276, 2, UI_DIM);
+      snprintf(line, sizeof(line), "CHIP: %d C", chip_temp);
+      text(line, 233, 318, 3);
+      break;
   }
-  for (int i = 0; i < 3; ++i)
-    rect(203 + i * 22, 360, 16, 5, int(page) == i ? UI_TEXT : UI_BG);
+  for (int i = 0; i < 4; ++i)
+    rect(192 + i * 22, 360, 16, 5, int(page) == i ? UI_TEXT : UI_BG);
   text("DESLIZE PARA OS LADOS", 233, 381, 2, UI_DIM);
 }
 
@@ -1056,17 +1091,15 @@ static void draw_hybrid_clock(uint16_t *buf, int y0, int rows, int dx, int dy,
     "OCIOSO", "AGUARDA", "OCUPADO", "FELIZ", "CONFUSO", "FORA", "ERRO", "OK"
   };
   static const char *const network_labels[] = {"DESLIG.", "CONECTA", "ONLINE", "OFFLINE"};
-  char target[8];
-  if (!alvo[0]) strcpy(target, "--");
-  else if (strlen(alvo) > sizeof(target) - 1) snprintf(target, sizeof(target), "%.5s..", alvo);
-  else strcpy(target, alvo);
-  const char *titles[] = {"AGENTE", "WI-FI", "ALVO"};
-  const char *values[] = {agent_labels[state], network_labels[net], target};
+  char battery[8];
+  battery_text(battery, sizeof(battery));
+  const char *titles[] = {"AGENTE", "WI-FI", "BATERIA"};
+  const char *values[] = {agent_labels[state], network_labels[net], battery};
   for (int i = 0; i < 3; ++i) {
     const int x = 81 + i * 103;
     frame(x, 294, 98, 58, amber);
     text(titles[i], x + 49, 302, 2, label, 90);
-    text(values[i], x + 49, 325, 2, amber, 90);
+    text(values[i], x + 49, 325, 2, i == 2 ? battery_color(battery_pct) : amber, 90);
   }
 }
 
@@ -1132,6 +1165,8 @@ static void panel_tap(display::Point p) {
         if (rotation_button(i).contains(p) && (i < 4 || accel_ready))
           next.rotation = static_cast<display::Rotation>(i);
       break;
+    case display::SettingsPage::Battery:
+      break;  // somente leitura
   }
   if (!save_settings(next)) Serial.println("Falha ao salvar ajustes");
 }
@@ -1228,7 +1263,11 @@ static void handle_serial() {
     if (ch != '\n' && ch != '\r') { line += ch; continue; }
     line.trim();
     if (line.length()) {
-      if (line == "acel") {
+      if (line == "bateria") {
+        read_power();
+        Serial.printf("Bateria: %d mV (%d%%) | USB (PC): %d | chip: %d C\n", battery_mv, battery_pct,
+                      usb_host, chip_temp);
+      } else if (line == "acel") {
         float x, y, z;
         if (board_read_accel(x, y, z))
           Serial.printf("Acelerometro: x=%+.3f g y=%+.3f g z=%+.3f g | total=%.3f g\n", x, y, z, sqrtf(x*x + y*y + z*z));
@@ -1289,6 +1328,7 @@ void setup() {
   rede_set_alvo_getter(net_get_alvo);
   rede_set_settings_handlers(get_settings, save_settings, get_turn, has_accel, clock_is_visible);
 
+  read_power();
   cur = target_for(IDLE);
   set_state(IDLE);
   last_activity = millis();
@@ -1301,6 +1341,8 @@ void loop() {
   static uint8_t clock_turn = 0;
   static uint32_t clock_state = 0;
   static RedeStatus clock_net = REDE_DESLIGADA;
+  static int clock_battery = -1;
+  static uint32_t last_power = 0;
   static uint32_t fps_t0 = millis();
   static int frames = 0;
 
@@ -1320,6 +1362,11 @@ void loop() {
   // Start the screensaver's own idle period only after returning to the eyes.
   if (!touching && settings_panel.expire(now_ms)) last_activity = now_ms;
   const bool panel_open = settings_panel.is_open();
+  if (now_ms - last_power >= 2000) {
+    last_power = now_ms;
+    read_power();
+    if (panel_open && settings_panel.page() == display::SettingsPage::Battery) panel_dirty = true;
+  }
   const bool blocks_shake = touching || panel_open || img_active || alert_active();
   if (blocks_shake) shake_reaction.cancel();
   if (accel_ready && now_ms - last_sample >= 25) {
@@ -1354,13 +1401,14 @@ void loop() {
   } else if (clock_visible) {
     const auto net = rede_status();
     const bool hybrid_changed = settings.clock_style == display::ClockStyle::Hybrid &&
-                                (clock_state != state_serial || clock_net != net);
+                                (clock_state != state_serial || clock_net != net || clock_battery != battery_pct);
     if (!screen_clock || drawn_minute != epoch / 60 || clock_turn != active_turn || hybrid_changed) {
       render_overlay(false, epoch);
       drawn_minute = epoch / 60;
       clock_turn = active_turn;
       clock_state = state_serial;
       clock_net = net;
+      clock_battery = battery_pct;
     } else delay(10);
   } else {
     render(dizzy ? shake_reaction.elapsed(now_ms) / 1000.f : -1.f);

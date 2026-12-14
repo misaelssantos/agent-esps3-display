@@ -155,6 +155,13 @@ bool board_accel_init() {
   return false;
 }
 
+// BAT_ADC = GPIO4, divisor 200k/100k a partir de VBAT (esquemático V1.2).
+int board_battery_mv() {
+  uint32_t sum = 0;
+  for (int i = 0; i < 16; ++i) sum += analogReadMilliVolts(4);
+  return sum * 3 / 16;
+}
+
 bool board_read_accel(float &x, float &y, float &z) {
   if (!accel_dev) return false;
   const uint8_t reg = 0x35 | 0x80;  // AX_L + I2C burst auto-increment

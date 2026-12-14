@@ -28,3 +28,4 @@ bool board_touch_init();
 bool board_read_touch(uint16_t *x, uint16_t *y);
 bool board_accel_init();
 bool board_read_accel(float &x, float &y, float &z);
+int board_battery_mv();

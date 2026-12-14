@@ -100,7 +100,9 @@ constexpr bool settings_pages_follow_horizontal_swipes() {
     const auto point = [turn](Point p) { return to_logical(to_screen(p, turn, 466), turn, 466); };
     assert(panel.swipe(point({310, 215}), point({220, 219})) && panel.page() == SettingsPage::Clock);
     assert(panel.swipe(point({305, 230}), point({210, 230})) && panel.page() == SettingsPage::Rotation);
-    assert(!panel.swipe(point({305, 230}), point({210, 230})) && panel.page() == SettingsPage::Rotation);
+    assert(panel.swipe(point({305, 230}), point({210, 230})) && panel.page() == SettingsPage::Battery);
+    assert(!panel.swipe(point({305, 230}), point({210, 230})) && panel.page() == SettingsPage::Battery);
+    assert(panel.swipe(point({210, 190}), point({305, 189})) && panel.page() == SettingsPage::Rotation);
     assert(panel.swipe(point({210, 190}), point({305, 189})) && panel.page() == SettingsPage::Clock);
     assert(panel.swipe(point({210, 210}), point({305, 209})) && panel.page() == SettingsPage::Brightness);
   }
@@ -125,6 +127,10 @@ constexpr bool settings_close_only_after_touch_inactivity() {
   return panel.expire(14984);
 }
 
+static_assert(display::battery_percent(0) == -1 && display::battery_percent(3000) == 0 &&
+              display::battery_percent(3300) == 0 && display::battery_percent(3750) == 30 &&
+              display::battery_percent(3850) == 55 && display::battery_percent(4150) == 100 &&
+              display::battery_percent(4300) == 100, "battery charge from voltage");
 static_assert(settings_pages_follow_horizontal_swipes(), "horizontal navigation across display settings");
 static_assert(settings_close_only_after_touch_inactivity(), "return to eyes after 15 seconds without input");
 

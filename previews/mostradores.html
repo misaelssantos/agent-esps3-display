@@ -56,8 +56,8 @@
     </figure>
     <figure>
       <div class="bezel"><canvas id="hybrid" width="466" height="466" role="img"
-        aria-label="Hora e data com indicadores amarelos de agente, rede e alvo"></canvas></div>
-      <figcaption><h2><span>C</span> Híbrido</h2><p>Hora, data e informações do display. Agente, Wi-Fi e alvo são simulados na prévia.</p></figcaption>
+        aria-label="Hora e data com indicadores de agente, rede e bateria"></canvas></div>
+      <figcaption><h2><span>C</span> Híbrido</h2><p>Hora, data e informações do display. Agente, Wi-Fi e bateria são simulados na prévia.</p></figcaption>
     </figure>
   </section>
 </main>
@@ -189,12 +189,12 @@
     windowBox(ctx, 75, 116, 316, 102, red);
     digits(ctx, now.time, center, 130, 1.4, red);
     digits(ctx, now.date, center, 234, .69, green);
-    const status = [['AGENTE', 'OCIOSO'], ['WI-FI', 'ONLINE'], ['ALVO', 'API']];
+    const status = [['AGENTE', 'OCIOSO'], ['WI-FI', 'ONLINE'], ['BATERIA', '87%']];
     status.forEach(([title, value], index) => {
       const x = 81 + 103 * index;
       windowBox(ctx, x, 294, 98, 58, amber);
       label(ctx, title, x + 49, 309, '#c2ae8b', 13);
-      label(ctx, value, x + 49, 332, amber, 17);
+      label(ctx, value, x + 49, 332, index === 2 ? green : amber, 17);
     });
   }
 
