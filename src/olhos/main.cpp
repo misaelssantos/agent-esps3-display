@@ -3,11 +3,14 @@
 // Estados do agente: ocioso, aguardando, processando, feliz, confuso.
 // Monitoração: fora_do_ar (fica), erro (~3 s e volta ao anterior), recuperado
 // (~4 s e vai para ocioso); aceitam o nome do alvo, mostrado embaixo dos olhos.
+// Cada agente pode se identificar (harness e nome); com mais de um, eles se
+// revezam na tela (agents.h).
 // - Rede (se wifi_secrets.h existir): http://olhos.local, ver rede.cpp
 // - Sem Wi-Fi configurado: passa sozinho pelos estados a cada 7 s
-// - Toque: próximo estado ou sai do relógio; deslize do topo: ajustes
+// - Toque: próximo estado (ou próximo agente, com mais de um) ou sai do relógio;
+//   deslize do topo: ajustes
 // - Serial (115200): nome do estado (ou 1..8), opcionalmente seguido do alvo,
-//   e Enter; "auto" liga/desliga a troca automática; "acel" lê o sensor em g
+//   e Enter; "@harness/agente " na frente identifica o agente; "auto" liga/desliga a troca automática; "acel" lê o sensor em g
 //
 // Desenho: a tela é renderizada em faixas de STRIP linhas em buffers na RAM
 // interna (2 buffers: enquanto um vai por DMA, o outro é desenhado). As formas
@@ -17,11 +20,14 @@
 #include <Preferences.h>
 #include <math.h>
 #include <time.h>
+#include "agents.h"
 #include "board.h"
 #include "display_settings.h"
 #include "jpeg_decoder.h"
 #include "rede.h"
 #include "shake_reaction.h"
+
+using namespace display;
 
 #define STRIP 24    // linhas por faixa (par)
 #define N LCD_W
@@ -267,7 +273,6 @@ static void draw_wifi(uint16_t *buf, int y0, int rows, float px, float py, float
 }
 
 // ---------------------------------------------------------------- estados
-enum State { IDLE, WAITING, THINKING, HAPPY, CONFUSED, ST_DOWN, ST_ERROR, ST_RECOVERED, NSTATES };
 static const char *STATE_NAMES[NSTATES] = {"ocioso", "aguardando", "processando", "feliz", "confuso",
                                            "fora_do_ar", "erro", "recuperado"};
 // nomes de eventos de monitoração aceitos no lugar do estado
@@ -276,7 +281,7 @@ static const struct { const char *event; State state; } EVENT_ALIASES[] = {
   {"monitoring.errors.new", ST_ERROR},
   {"monitoring.target.recovered", ST_RECOVERED},
 };
-static const float ERROR_SECS = 3.3f, RECOVERED_SECS = 4.2f;  // estados passageiros
+
 
 static const Color C_RED = {255, 55, 55}, C_AMBER = {255, 165, 30}, C_GREEN = {70, 255, 150},
                    C_WHITE = {235, 245, 255}, C_SPARK = {255, 255, 200};
@@ -341,8 +346,9 @@ static Face target_for(State s) {
   return f;
 }
 
-static State state = IDLE;
-static float state_t = 0;
+static Agents agents;
+static State state = IDLE;    // o que está na tela: copiado do agente da vez em present()
+static float state_t = 0;     // segundos nesse estado
 static Face cur;
 static float look_x = 0, look_y = 0, look_tx = 0, look_ty = 0, next_look = 1;
 static float blink_in = 3, blink_ph = -1;
@@ -357,8 +363,6 @@ static RedeStatus net_st = REDE_DESLIGADA;
 static float net_t = 0;       // segundos desde a última mudança de status
 static float net_ui = 0;      // opacidade do painel
 static bool celebrating = false;
-static State before_celebrate = IDLE;
-static uint32_t celebrate_serial = 0;
 
 // imagem enviada pela rede: fica na tela até img_until ou até outra ação
 static uint16_t *img_fb;  // N x N, RGB565 com bytes trocados, na PSRAM
@@ -396,57 +400,44 @@ static uint8_t get_turn() { return active_turn; }
 static bool has_accel() { return accel_ready; }
 static bool clock_is_visible() { return screen_clock; }
 
-// nome do alvo (monitoração) mostrado embaixo dos olhos; só ASCII, a fonte não tem acentos
-static char alvo[41] = "";
-// "erro" é passageiro: guarda para onde voltar
-static State error_return = IDLE;
-static char error_return_alvo[41] = "";
-
-static void set_alvo(char *dst, const char *src) {
-  // UTF-8 -> ASCII: letras acentuadas (U+00C0..U+00FF) viram a letra sem acento
-  static const char LATIN1[] = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYTsaaaaaaaceeeeiiiidnooooo/ouuuuyty";
-  int n = 0;
-  for (const uint8_t *p = (const uint8_t *)src; *p && n < 40; p++) {
-    uint8_t ch = *p;
-    if (ch == 0xC3 && p[1] >= 0x80 && p[1] <= 0xBF) { dst[n++] = LATIN1[*++p - 0x80]; continue; }
-    if (ch >= 0x80) {  // outro caractere multibyte: pula os bytes de continuação
-      while ((p[1] & 0xC0) == 0x80) p++;
-      dst[n++] = '?';
-      continue;
-    }
-    dst[n++] = ch < 32 ? ' ' : (char)ch;
-  }
-  dst[n] = 0;
+static void log_state(const Agent &a) {
+  Serial.printf("estado: %s", STATE_NAMES[a.state]);
+  if (a.target[0]) Serial.printf(" (%s)", a.target);
+  if (a.harness[0] || a.name[0]) Serial.printf(" @%s/%s", a.harness, a.name);
+  Serial.println();
 }
 
-static void set_state(State s, const char *alvo_new = "") {
-  if (s == ST_ERROR && state != ST_ERROR) {  // lembra o estado (e o alvo) de antes do alerta
-    error_return = state == ST_RECOVERED ? IDLE : state;
-    strcpy(error_return_alvo, alvo);
-  }
+// toda troca de estado tira da tela a imagem e a comemoração do Wi-Fi
+static void screen_changed() {
   img_active = false;
+  celebrating = false;
   state_serial++;
-  state = s;
-  state_t = 0;
   last_change = millis();
-  set_alvo(alvo, alvo_new);
-  if (alvo[0]) Serial.printf("estado: %s (%s)\n", STATE_NAMES[s], alvo);
-  else Serial.printf("estado: %s\n", STATE_NAMES[s]);
+}
+
+static const Agent &agent_state(State s, const char *target, const char *harness, const char *name) {
+  screen_changed();
+  const Agent &a = agents.command(s, target, harness, name, millis());
+  log_state(a);
+  return a;
+}
+
+// toque ou troca automática: não é notícia de nenhum agente
+static void local_state(State s) {
+  screen_changed();
+  agents.set_current(s);
+  log_state(agents.current());
+}
+
+// O Wi-Fi comemora com os olhos felizes por cima do agente, sem mexer nele.
+static void present() {
+  state = celebrating ? HAPPY : agents.current().state;
+  state_t = celebrating ? net_t : agents.current().shown_ms / 1000.f;
 }
 
 static float frand(float a, float b) { return a + (b - a) * (esp_random() / 4294967295.f); }
 
 static void update(float dt) {
-  state_t += dt;
-  // estados passageiros voltam sozinhos
-  if (state == ST_ERROR && state_t > ERROR_SECS) {
-    char a[41];
-    strcpy(a, error_return_alvo);
-    set_state(error_return, a);
-  } else if (state == ST_RECOVERED && state_t > RECOVERED_SECS) {
-    set_state(IDLE);
-  }
-
   Face tgt = target_for(state);
   float k = 1.f - expf(-dt * 9.f);
   float *c = (float *)&cur, *t = (float *)&tgt;
@@ -627,19 +618,14 @@ static void update_net(float dt) {
   RedeStatus ns = rede_status();
   if (ns != net_st) {
     if (ns == REDE_CONECTADA) {  // comemora: olhos felizes por 2,5 s
-      before_celebrate = state == HAPPY ? IDLE : state;
-      set_state(HAPPY);
+      screen_changed();
       celebrating = true;
-      celebrate_serial = state_serial;
     }
     net_st = ns;
     net_t = 0;
   }
   net_t += dt;
-  if (celebrating && net_t > 2.5f) {
-    celebrating = false;
-    if (state_serial == celebrate_serial) set_state(before_celebrate);  // ninguém mandou outro estado
-  }
+  if (celebrating && net_t > 2.5f) celebrating = false;
   bool show = ns == REDE_CONECTANDO || ns == REDE_CAIU || (ns == REDE_CONECTADA && net_t < 7.f);
   net_ui += ((show ? 1.f : 0.f) - net_ui) * (1.f - expf(-dt * 5.f));
 }
@@ -781,20 +767,47 @@ static void glitch_strip(uint16_t *buf, int y0, int rows) {
   }
 }
 
-// nome do alvo embaixo dos olhos: grande até caber, depois menor, depois cortado com ".."
-static void draw_alvo(uint16_t *buf, int y0, int rows, Color c, float alpha) {
-  const float top = 340.f, R = 196.f;  // R: por dentro do anel da borda
-  if (!alvo[0] || alpha < 0.01f || y0 + rows < top || y0 > top + 21) return;
+// texto embaixo do rosto: grande até caber, depois menor, depois cortado com ".."
+static void draw_label(uint16_t *buf, int y0, int rows, const char *label, float top, int max_scale,
+                       Color c, float alpha) {
+  const float R = 196.f;  // por dentro do anel da borda
+  if (!label[0] || alpha < 0.01f || y0 + rows < top || y0 > top + 7 * max_scale) return;
   auto fit = [&](int k) {
     float dy = top + 7 * k - N / 2.f;
     return (int)((2.f * sqrtf(fmaxf(R * R - dy * dy, 0.f)) - 8.f) / (6 * k));
   };
-  int len = strlen(alvo), k = 3, maxc = fit(3);
-  if (len > maxc) { k = 2; maxc = fit(2); }
+  int len = strlen(label), k = max_scale, maxc = fit(k);
+  if (len > maxc && k > 2) { k = 2; maxc = fit(k); }
   char s[41];
-  strcpy(s, alvo);
+  strcpy(s, label);
   if (len > maxc) { s[maxc - 2] = '.'; s[maxc - 1] = '.'; s[maxc] = 0; }
   draw_text(buf, y0, rows, s, N / 2.f, top, k, 1e9f, c, alpha);
+}
+
+static Color brand_color(const char *harness) {
+  switch (face_for(harness)) {
+    case FaceKind::Clawd: return {217, 119, 87};
+    case FaceKind::Hermes: return {255, 215, 0};
+    default: return {0, 190, 255};
+  }
+}
+
+// alvo, nome do agente e, no rodízio, um pontinho por agente
+static void draw_identity(uint16_t *buf, int y0, int rows) {
+  const Agent &a = agents.current();
+  draw_label(buf, y0, rows, a.target, 340.f, 3, fx_text_col, fx_text_alpha);
+  const float alpha = 1.f - net_ui;  // o log do Wi-Fi ocupa o mesmo lugar
+  if (alpha < 0.01f) return;
+  const char *name = a.name[0] || face_for(a.harness) != FaceKind::Default ? a.name : a.harness;
+  draw_label(buf, y0, rows, name, a.target[0] ? 376.f : 366.f, 2,
+             mixc(brand_color(a.harness), C_WHITE, 0.35f), 0.75f * alpha);
+  if (agents.count() < 2) return;
+  for (int i = 0; i < agents.count(); i++) {
+    const float x = N / 2.f + (i - (agents.count() - 1) / 2.f) * 14.f, y = 402.f, r = 4.f;
+    draw_sdf(buf, y0, rows, x - r, y - r, x + r, y + r, brand_color(agents.at(i).harness),
+             (i == agents.visible() ? 1.f : 0.25f) * alpha,
+             [=](float px, float py) { return hypotf(px - x, py - y) - r; });
+  }
 }
 
 static void draw_effects(uint16_t *buf, int y0, int rows) {
@@ -878,7 +891,7 @@ static void render(float dizzy_t) {
     if (dizzy_t >= 0.f) for (const Star &s : stars)
       draw_sdf(buf, y0, rows, s.x - s.reach, s.y - s.reach, s.x + s.reach, s.y + s.reach, C_SPARK, s.alpha,
                [&s](float x, float y) { return fminf(brow_sdf(s.a, x, y), brow_sdf(s.b, x, y)); });
-    draw_alvo(buf, y0, rows, fx_text_col, fx_text_alpha);
+    draw_identity(buf, y0, rows);
     if (net_ui > 0.01f) draw_net(buf, y0, rows);
     if (fx_glitch) glitch_strip(buf, y0, rows);
     board_draw(board, 0, y0, N, y0 + rows, buf);
@@ -1215,45 +1228,42 @@ static void handle_touch(bool touching, display::Point raw, bool screen_clock) {
       settings_panel.open(last_activity);
       panel_dirty = true;
     } else if (!started_in_panel && !dismiss_only && !moved) {
-      set_state((State)((state + 1) % NSTATES));
+      if (agents.count() > 1) { screen_changed(); agents.next(); }
+      else local_state((State)((agents.current().state + 1) % NSTATES));
     }
   }
   was_touching = touching;
 }
 
-static bool alert_active() { return state == ST_DOWN || state == ST_ERROR || state == ST_RECOVERED; }
+static bool alert_active() { return agents.alert(); }
 
 // ---------------------------------------------------------------- comandos
 // Mesmo vocabulário para serial e rede: nome do estado, 1..8, nome de evento de
-// monitoração (monitoring.target.down...) ou "auto". alvo_arg: nome do alvo (opcional).
-// Devolve a mensagem de resultado; ok=false se o comando não existe.
-static String run_command(String cmd, bool &ok, String alvo_arg = "") {
+// monitoração (monitoring.target.down...) ou "auto". Preenche msg com o resultado e
+// agent com quem enviou; devolve false se o comando não existe.
+static bool run_command(Command c, const Agent *&agent, String &msg) {
+  agent = nullptr;
+  String &cmd = c.state;
   cmd.trim();
   int sp = cmd.indexOf(' ');  // serial: "fora_do_ar api.exemplo.com"
-  if (sp > 0 && alvo_arg.isEmpty()) { alvo_arg = cmd.substring(sp + 1); alvo_arg.trim(); cmd = cmd.substring(0, sp); }
+  if (sp > 0 && c.target.isEmpty()) { c.target = cmd.substring(sp + 1); c.target.trim(); cmd = cmd.substring(0, sp); }
   cmd.toLowerCase();
-  ok = true;
-  for (const auto &a : EVENT_ALIASES)
-    if (cmd == a.event) {
-      set_state(a.state, alvo_arg.c_str());
-      return STATE_NAMES[state];
-    }
   if (cmd == "auto") {
     auto_cycle = !auto_cycle;
     last_change = millis();
-    return String("troca automatica ") + (auto_cycle ? "ligada" : "desligada");
+    msg = String("troca automatica ") + (auto_cycle ? "ligada" : "desligada");
+    return true;
   }
-  if (cmd.length() == 1 && cmd[0] >= '1' && cmd[0] < '1' + NSTATES) {
-    set_state((State)(cmd[0] - '1'), alvo_arg.c_str());
-    return STATE_NAMES[state];
-  }
+  int found = -1;
+  for (const auto &a : EVENT_ALIASES)
+    if (cmd == a.event) found = a.state;
+  if (cmd.length() == 1 && cmd[0] >= '1' && cmd[0] < '1' + NSTATES) found = cmd[0] - '1';
   for (int i = 0; i < NSTATES; i++)
-    if (cmd == STATE_NAMES[i]) {
-      set_state((State)i, alvo_arg.c_str());
-      return STATE_NAMES[i];
-    }
-  ok = false;
-  return "estado desconhecido: " + cmd;
+    if (cmd == STATE_NAMES[i]) found = i;
+  if (found < 0) { msg = "estado desconhecido: " + cmd; return false; }
+  agent = &agent_state((State)found, c.target.c_str(), c.harness.c_str(), c.name.c_str());
+  msg = STATE_NAMES[found];
+  return true;
 }
 
 static void handle_serial() {
@@ -1273,8 +1283,18 @@ static void handle_serial() {
           Serial.printf("Acelerometro: x=%+.3f g y=%+.3f g z=%+.3f g | total=%.3f g\n", x, y, z, sqrtf(x*x + y*y + z*z));
         else Serial.println("Acelerometro: sem leitura I2C");
       } else {
-        bool ok;
-        String msg = run_command(line, ok);
+        Command c;
+        const int id_end = line[0] == '@' ? line.indexOf(' ') : -1;  // "@harness/agente estado"
+        if (id_end > 0) {
+          const String id = line.substring(1, id_end);
+          const int slash = id.indexOf('/');
+          c.harness = slash < 0 ? id : id.substring(0, slash);
+          if (slash >= 0) c.name = id.substring(slash + 1);
+        }
+        c.state = line.substring(id_end + 1);
+        const Agent *agent;
+        String msg;
+        const bool ok = run_command(c, agent, msg);
         if (ok) last_activity = millis();
         if (!ok || msg.startsWith("troca")) Serial.println(msg);
       }
@@ -1284,9 +1304,8 @@ static void handle_serial() {
 }
 
 // ponte para rede.cpp
-static bool net_set_state(const String &name, const String &alvo_arg, String &msg) {
-  bool ok;
-  msg = run_command(name, ok, alvo_arg);
+static bool net_set_state(const Command &c, const Agent *&agent, String &msg) {
+  const bool ok = run_command(c, agent, msg);
   if (ok) {
     auto_cycle = false;  // a partir do primeiro comando, quem manda é o agente
     last_activity = millis();
@@ -1294,8 +1313,7 @@ static bool net_set_state(const String &name, const String &alvo_arg, String &ms
   }
   return ok;
 }
-static const char *net_get_state() { return STATE_NAMES[state]; }
-static const char *net_get_alvo() { return alvo; }
+static const Agents &net_get_agents() { return agents; }
 
 void setup() {
   Serial.begin(115200);
@@ -1320,17 +1338,15 @@ void setup() {
   if (settings.rotation != display::Rotation::Auto) change_turn(static_cast<uint8_t>(settings.rotation));
   auto_rotate.reset(active_turn);
   Serial.println("Comandos: ocioso | aguardando | processando | feliz | confuso | fora_do_ar | erro |"
-                 " recuperado | 1..8 | auto | acel  (opcional: nome do alvo depois do estado)");
+                 " recuperado | 1..8 | auto | acel  (opcional: @harness/agente antes e nome do alvo depois do estado)");
 
   // com Wi-Fi configurado a troca automática começa desligada: o agente comanda
-  auto_cycle = !rede_begin(net_set_state, net_get_state, STATE_NAMES, NSTATES);
+  auto_cycle = !rede_begin(net_set_state, net_get_agents, STATE_NAMES, NSTATES);
   rede_set_image_handler(show_image);
-  rede_set_alvo_getter(net_get_alvo);
   rede_set_settings_handlers(get_settings, save_settings, get_turn, has_accel, clock_is_visible);
 
   read_power();
   cur = target_for(IDLE);
-  set_state(IDLE);
   last_activity = millis();
 }
 
@@ -1385,9 +1401,11 @@ void loop() {
     }
   }
   const bool dizzy = shake_reaction.active(now_ms);
-  if (auto_cycle && !panel_open && !screen_clock && !img_active && !dizzy && now_ms - last_change > AUTO_MS)
-    set_state((State)((state + 1) % NSTATES));
+  if (auto_cycle && agents.count() < 2 && !panel_open && !screen_clock && !img_active && !dizzy && now_ms - last_change > AUTO_MS)
+    local_state((State)((agents.current().state + 1) % NSTATES));
 
+  if (agents.tick(now_ms, img_active || panel_open || screen_clock || dizzy, touching)) state_serial++;
+  present();
   update(dt);
   const time_t epoch = time(nullptr);
   const bool clock_visible = display::clock_due(settings, last_activity, now_ms,
@@ -1416,7 +1434,7 @@ void loop() {
   screen_clock = clock_visible;
 
   frames++;
-  if (millis() - fps_t0 >= 30000) {
+  if (millis() - fps_t0 >= 10000) {
     Serial.printf("fps: %.1f\n", frames * 1000.f / (millis() - fps_t0));
     frames = 0;
     fps_t0 = millis();

@@ -3,10 +3,12 @@
 //   POST http://olhos.local/estado            corpo {"estado":"processando"} (ou só: processando)
 //   GET  http://olhos.local/estado?set=feliz  atalho para testar no navegador
 //   alvo opcional: {"estado":"fora_do_ar","alvo":"api.exemplo.com"} ou ?set=...&alvo=...
+//   identificação opcional do agente: "harness":"claude","agente":"default" (ou na query)
 //   POST http://olhos.local/imagem  corpo = JPEG (Content-Type: image/jpeg),
 //        cabecalho opcional X-Segundos: 5 (0,5..120)
 // Descoberta: mDNS "olhos.local" e serviço DNS-SD _olhos._tcp (porta 80).
 #include "rede.h"
+#include "json_text.h"
 #include <stdarg.h>
 
 #if __has_include("wifi_secrets.h")
@@ -71,7 +73,7 @@ RedeStatus rede_status() { return status; }
 
 static WebServer server(80);
 static SetStateFn set_state_fn;
-static GetStateFn get_state_fn;
+static GetAgentsFn get_agents_fn;
 static const char *const *state_names;
 static int n_states;
 static bool services_up = false;
@@ -120,15 +122,19 @@ static String json_escape(const String &s) {
   return out;
 }
 
-static GetStateFn get_alvo_fn;
-void rede_set_alvo_getter(GetStateFn fn) { get_alvo_fn = fn; }
-
-static String state_json() {
-  String j = "{\"estado\":\"";
-  j += get_state_fn();
-  j += "\",\"alvo\":\"";
-  if (get_alvo_fn) j += json_escape(get_alvo_fn());
-  j += "\",\"estados\":[";
+// "agentes" vem antes de "estado": o display.sh antigo lê a última ocorrência de "estado"
+static String state_json(const display::Agent &top) {
+  auto fields = [](const display::Agent &a) {
+    return String("\"estado\":\"") + state_names[a.state] + "\",\"alvo\":\"" + json_escape(a.target) +
+           "\",\"harness\":\"" + json_escape(a.harness) + "\",\"agente\":\"" + json_escape(a.name) + "\"";
+  };
+  const display::Agents &agents = get_agents_fn();
+  String j = "{\"agentes\":[";
+  for (int i = 0; i < agents.count(); i++) {
+    if (i) j += ',';
+    j += "{" + fields(agents.at(i)) + "}";
+  }
+  j += "]," + fields(top) + ",\"estados\":[";
   for (int i = 0; i < n_states; i++) {
     if (i) j += ',';
     j += '"'; j += state_names[i]; j += '"';
@@ -136,57 +142,37 @@ static String state_json() {
   return j + "]}";
 }
 
-// valor de texto de uma chave do JSON (parser mínimo; entende \" e \\); found=false se não existe
-static String json_field(const String &body, const char *key, bool &found) {
-  String k = String("\"") + key + "\"";
-  int i = body.indexOf(k);
-  found = false;
-  if (i < 0) return String();
-  int colon = body.indexOf(':', i + k.length());
-  int q = colon < 0 ? -1 : body.indexOf('"', colon + 1);
-  if (q < 0) return String();
-  String out;
-  for (int j = q + 1; j < (int)body.length(); j++) {
-    char c = body[j];
-    if (c == '\\' && j + 1 < (int)body.length()) { out += body[++j]; continue; }
-    if (c == '"') { found = true; return out; }
-    out += c;
-  }
-  return String();
+static String body_text(const String &body, const char *key) {
+  char value[161];  // 40 caracteres de até 4 bytes
+  display::json_text(body.c_str(), key, value, sizeof(value));
+  return value;
 }
 
-// aceita {"estado":"x","alvo":"y"} ou o nome puro no corpo
-static String extract_state(const String &body) {
-  bool found;
-  String v = json_field(body, "estado", found);
-  return found ? v : (body.indexOf("\"estado\"") < 0 ? body : String());
-}
-
-static void apply(const String &name, const String &alvo = String()) {
+static void apply(const Command &cmd) {
   String msg;
-  if (set_state_fn(name, alvo, msg)) {
-    server.send(200, "application/json", "{\"ok\":true," + state_json().substring(1));
+  const display::Agent *agent = nullptr;
+  if (set_state_fn(cmd, agent, msg)) {
+    server.send(200, "application/json",
+                "{\"ok\":true," + state_json(agent ? *agent : get_agents_fn().current()).substring(1));
   } else {
     server.send(400, "application/json", "{\"ok\":false,\"erro\":\"" + json_escape(msg) + "\"}");
   }
 }
 
 static void handle_estado() {
-  if (server.method() == HTTP_POST) {
+  const bool post = server.method() == HTTP_POST;
+  const char *state_arg = post ? "estado" : "set";
+  if (server.hasArg(state_arg)) {  // formulário ou atalho do navegador
+    apply({server.arg(state_arg), server.arg("alvo"), server.arg("harness"), server.arg("agente")});
+  } else if (post) {
     // envie JSON (Content-Type: application/json) ou texto puro (text/plain);
     // corpo de formulário sem "=" é descartado pelo WebServer
-    if (server.hasArg("estado")) {
-      apply(server.arg("estado"), server.arg("alvo"));
-    } else {
-      String body = server.arg("plain");
-      bool found;
-      String alvo = json_field(body, "alvo", found);
-      apply(extract_state(body), alvo);
-    }
-  } else if (server.hasArg("set")) {
-    apply(server.arg("set"), server.arg("alvo"));
+    const String body = server.arg("plain");
+    if (body.indexOf("\"estado\"") < 0) apply({body, "", "", ""});  // só o nome do estado
+    else apply({body_text(body, "estado"), body_text(body, "alvo"), body_text(body, "harness"),
+                body_text(body, "agente")});
   } else {
-    server.send(200, "application/json", state_json());
+    server.send(200, "application/json", state_json(get_agents_fn().current()));
   }
 }
 
@@ -266,6 +252,7 @@ static void handle_root() {
   String t = "olhos de robo\n\n"
              "GET  /estado              estado atual\n"
              "POST /estado              {\"estado\":\"<nome>\"}\n"
+             "                          opcionais: alvo, harness, agente\n"
              "GET  /estado?set=<nome>   atalho para o navegador\n"
              "GET  /configuracoes      brilho, relogio e rotacao\n"
              "POST /configuracoes      ajustes parciais em JSON\n"
@@ -275,9 +262,9 @@ static void handle_root() {
   server.send(200, "text/plain; charset=utf-8", t + "\n");
 }
 
-bool rede_begin(SetStateFn set_fn, GetStateFn get_fn, const char *const *names, int n_names) {
+bool rede_begin(SetStateFn set_fn, GetAgentsFn get_fn, const char *const *names, int n_names) {
   set_state_fn = set_fn;
-  get_state_fn = get_fn;
+  get_agents_fn = get_fn;
   state_names = names;
   n_states = n_names;
 
@@ -374,13 +361,12 @@ void rede_loop() {
 
 #else  // sem wifi_secrets.h
 
-bool rede_begin(SetStateFn, GetStateFn, const char *const *, int) {
+bool rede_begin(SetStateFn, GetAgentsFn, const char *const *, int) {
   Serial.println("Wi-Fi: desligado (crie src/olhos/wifi_secrets.h a partir do .example)");
   return false;
 }
 void rede_loop() {}
 void rede_set_image_handler(ShowImageFn) {}
-void rede_set_alvo_getter(GetStateFn) {}
 void rede_set_settings_handlers(GetSettingsFn, ApplySettingsFn, GetTurnFn, GetFlagFn, GetFlagFn) {}
 
 #endif
