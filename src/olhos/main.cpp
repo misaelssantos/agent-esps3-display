@@ -13,7 +13,7 @@
 //   e Enter; "@harness/agente " na frente identifica o agente; "auto" liga/desliga a troca automática; "acel" lê o sensor em g
 //
 // Desenho: a tela é renderizada em faixas de STRIP linhas em buffers na RAM
-// interna (2 buffers: enquanto um vai por DMA, o outro é desenhado). As formas
+// interna. Cada núcleo desenha uma faixa enquanto as anteriores vão por DMA. As formas
 // são funções de distância (SDF), o que dá bordas suavizadas de graça.
 
 #include <Arduino.h>
@@ -27,16 +27,18 @@
 #include "jpeg_decoder.h"
 #include "rede.h"
 #include "rosto_clawd.h"
+#include "rosto_hermes.h"
 #include "shake_reaction.h"
 
 using namespace display;
 
 #define STRIP 24    // linhas por faixa (par)
+#define BUFS 4      // duas faixas sendo desenhadas e duas indo para a tela
 #define AUTO_MS 7000
 
 static Board board;
 static SemaphoreHandle_t free_bufs;
-static uint16_t *bufs[2];
+static uint16_t *bufs[BUFS];
 static display::Settings settings;
 static Preferences prefs;
 static bool prefs_ready;
@@ -444,13 +446,17 @@ static void draw_net(uint16_t *buf, int y0, int rows) {
 }
 
 static int which = 0;  // buffer da próxima faixa
+static uint16_t *next_buf() {  // os buffers são liberados na ordem em que foram enviados
+  xSemaphoreTake(free_bufs, portMAX_DELAY);
+  uint16_t *buf = bufs[which];
+  which = (which + 1) % BUFS;
+  return buf;
+}
 
 static void render_image() {
   for (int y0 = 0; y0 < LCD_H; y0 += STRIP) {
     int rows = min(STRIP, LCD_H - y0);
-    xSemaphoreTake(free_bufs, portMAX_DELAY);
-    uint16_t *buf = bufs[which];
-    which ^= 1;
+    uint16_t *buf = next_buf();
     if (active_turn == 0) {
       memcpy(buf, img_fb + y0 * N, N * rows * 2);  // PSRAM -> RAM interna (o DMA lê daqui)
     } else {
@@ -616,6 +622,63 @@ static void draw_sparkles(uint16_t *buf, int y0, int rows) {
   }
 }
 
+// Ajudante no outro núcleo (o do Wi-Fi, que tem prioridade): desenha uma faixa por vez.
+static struct {
+  void (*draw)(const void *ctx, uint16_t *buf, int y0, int rows);
+  const void *ctx;
+  uint16_t *buf;
+  int y0, rows;
+} job;
+static SemaphoreHandle_t job_ready, job_done;
+
+static void helper_task(void *) {
+  for (;;) {
+    xSemaphoreTake(job_ready, portMAX_DELAY);
+    job.draw(job.ctx, job.buf, job.y0, job.rows);
+    xSemaphoreGive(job_done);
+  }
+}
+
+// Cada envio espera o anterior sair pelo barramento: esta tarefa dorme nessa espera
+// para os dois núcleos continuarem desenhando. buf nulo marca o fim do quadro.
+struct Strip { uint16_t *buf; int y0, rows; };
+static QueueHandle_t send_queue;
+static SemaphoreHandle_t frame_sent;
+
+static void sender_task(void *) {
+  Strip strip;
+  for (;;) {
+    xQueueReceive(send_queue, &strip, portMAX_DELAY);
+    if (strip.buf) board_draw(board, 0, strip.y0, N, strip.y0 + strip.rows, strip.buf);
+    else xSemaphoreGive(frame_sent);
+  }
+}
+static void send_strip(const Strip &strip) { xQueueSend(send_queue, &strip, portMAX_DELAY); }
+
+// Chama draw(buf, y0, rows) para a tela toda, nos dois núcleos: draw só pode ler
+// o que foi preparado antes. Só volta com o quadro todo enviado: o resto do programa
+// também fala com a tela (brilho, imagem, relógio).
+template <typename F>
+static void draw_strips(const F &draw) {
+  for (int y0 = 0; y0 < LCD_H; y0 += 2 * STRIP) {
+    const int y1 = y0 + STRIP, rows = min(STRIP, LCD_H - y0), more = min(STRIP, LCD_H - y1);
+    uint16_t *a = next_buf(), *b = more > 0 ? next_buf() : nullptr;
+    if (b) {
+      job = {[](const void *ctx, uint16_t *buf, int y, int n) { (*static_cast<const F *>(ctx))(buf, y, n); },
+             &draw, b, y1, more};
+      xSemaphoreGive(job_ready);
+    }
+    draw(a, y0, rows);
+    send_strip({a, y0, rows});
+    if (b) {
+      xSemaphoreTake(job_done, portMAX_DELAY);
+      send_strip({b, y1, more});
+    }
+  }
+  send_strip({nullptr, 0, 0});
+  xSemaphoreTake(frame_sent, portMAX_DELAY);
+}
+
 static void render(float dizzy_t) {
   build_shapes(dizzy_t);
   struct Star { BrowShape a, b; float x, y, reach, alpha; } stars[4];
@@ -635,23 +698,21 @@ static void render(float dizzy_t) {
   // tontura e comemoração do Wi-Fi usam sempre os olhos
   const Agent &agent = agents.current();
   const FaceKind face = dizzy_t >= 0.f || celebrating ? FaceKind::Default : face_for(agent.harness);
-  if (face == FaceKind::Clawd) {
+  if (face != FaceKind::Default) {
     const Mood mood = make_mood(state, state_t, brand_color(agent.harness));
-    clawd_prepare(mood);
+    if (face == FaceKind::Clawd) clawd_prepare(mood);
+    else hermes_prepare(mood);
     col = brand_color(agent.harness);  // anel de processamento
     fx_text_col = mood.col;
   }
-  for (int y0 = 0; y0 < LCD_H; y0 += STRIP) {
-    int rows = min(STRIP, LCD_H - y0);
-    xSemaphoreTake(free_bufs, portMAX_DELAY);
-    uint16_t *buf = bufs[which];
-    which ^= 1;
+  draw_strips([&](uint16_t *buf, int y0, int rows) {
     memset(buf, 0, N * rows * 2);
 
     if (dizzy_t < 0.f && cur.ring > 0.01f) draw_ring(buf, y0, rows, ring_head, cur.ring, col);
     if (fx_ring_alpha > 0.01f) draw_ring_arc(buf, y0, rows, fx_ring_sweep, fx_ring_alpha, fx_ring_col);
     if (state == ST_RECOVERED && state_t < 0.7f) draw_ring_arc(buf, y0, rows, 1.f, 0.35f, C_RED);
     if (face == FaceKind::Clawd) clawd_draw(buf, y0, rows);
+    else if (face == FaceKind::Hermes) hermes_draw(buf, y0, rows);
     else for (int i = 0; i < 2; i++) {
       const EyeShape &e = eyes[i];
       if (e.hw > 0)
@@ -671,21 +732,14 @@ static void render(float dizzy_t) {
     draw_identity(buf, y0, rows);
     if (net_ui > 0.01f) draw_net(buf, y0, rows);
     if (fx_glitch) glitch_strip(buf, y0, rows);
-    board_draw(board, 0, y0, N, y0 + rows, buf);
-  }
+  });
 }
 
 // Painel e relógio usam o mesmo espaço lógico dos olhos e do toque.
 static void box(uint16_t *buf, int y0, int rows, int x, int y, int w, int h, Color c) {
-  const auto a = display::to_screen({x, y}, active_turn, N);
-  const auto b = display::to_screen({x + w - 1, y + h - 1}, active_turn, N);
-  const int left = min(a.x, b.x), right = max(a.x, b.x);
   uint16_t pixel = 0;
   blend_max(&pixel, c.r, c.g, c.b);
-  for (int row = max(y0, min(a.y, b.y)); row <= min(y0 + rows - 1, max(a.y, b.y)); ++row) {
-    uint16_t *p = buf + (row - y0) * N + left;
-    for (int col = left; col <= right; ++col) *p++ = pixel;
-  }
+  fill_rect(buf, y0, rows, x, y, w, h, pixel);
 }
 
 // A placa não liga o carregador nem os 5 V do USB a nenhum GPIO: só dá para
@@ -907,9 +961,7 @@ static void render_overlay(bool panel, time_t epoch) {
   }
   for (int y0 = 0; y0 < LCD_H; y0 += STRIP) {
     const int rows = min(STRIP, LCD_H - y0);
-    xSemaphoreTake(free_bufs, portMAX_DELAY);
-    uint16_t *buf = bufs[which];
-    which ^= 1;
+    uint16_t *buf = next_buf();
     memset(buf, 0, N * rows * 2);
     if (panel) {
       draw_settings_panel(buf, y0, rows);
@@ -1097,11 +1149,17 @@ void setup() {
   delay(1500);
   Serial.println("\n=== olhos de robo ===");
 
-  free_bufs = xSemaphoreCreateCounting(2, 2);
+  free_bufs = xSemaphoreCreateCounting(BUFS, BUFS);
   for (auto &b : bufs) {
     b = (uint16_t *)heap_caps_malloc(N * STRIP * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     assert(b);
   }
+  job_ready = xSemaphoreCreateBinary();
+  job_done = xSemaphoreCreateBinary();
+  frame_sent = xSemaphoreCreateBinary();
+  send_queue = xQueueCreate(BUFS + 1, sizeof(Strip));
+  xTaskCreatePinnedToCore(sender_task, "envio", 4096, nullptr, 2, nullptr, xPortGetCoreID());
+  xTaskCreatePinnedToCore(helper_task, "faixas", 8192, nullptr, 1, nullptr, 1 - xPortGetCoreID());
   ring_init();
   board_lcd_init(board, on_done, N * STRIP * 2);
   Serial.printf("Tela: %s | Touch: %s\n", board.is_sh8601 ? "SH8601" : "CO5300",

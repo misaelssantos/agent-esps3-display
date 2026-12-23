@@ -34,6 +34,7 @@ static inline void blend_max(uint16_t *p, float r, float g, float b) {
 
 // ---------------------------------------------------------------- formas
 struct Color { float r, g, b; };
+
 static const Color C_RED = {255, 55, 55}, C_AMBER = {255, 165, 30}, C_GREEN = {70, 255, 150},
                    C_WHITE = {235, 245, 255}, C_SPARK = {255, 255, 200};
 static inline float smooth01(float x) { x = constrain(x, 0.f, 1.f); return x * x * (3.f - 2.f * x); }
@@ -133,6 +134,107 @@ static void paint_sdf(uint16_t *buf, int y0, int rows, float lx0, float ly0, flo
   blit_sdf<true>(buf, y0, rows, lx0, ly0, lx1, ly1, c, alpha, sdf);
 }
 
+// ---------------------------------------------------------------- polígonos
+// Vértices lógicos; poly_ready() os leva para a tela, uma vez por quadro.
+struct Poly { float x[96], y[96]; int n; float top, bottom; };
+
+static void poly_ready(Poly &p) {
+  // eixos lógicos vistos na tela, para girar com frações de pixel
+  int ox, oy, xx, xy, yx, yy;
+  logical_to_screen(0, 0, ox, oy);
+  logical_to_screen(1, 0, xx, xy);
+  logical_to_screen(0, 1, yx, yy);
+  xx -= ox; xy -= oy; yx -= ox; yy -= oy;
+  p.top = 1e9f; p.bottom = -1e9f;
+  for (int i = 0; i < p.n; i++) {
+    const float u = p.x[i] - 0.5f, v = p.y[i] - 0.5f;
+    p.x[i] = ox + 0.5f + u * xx + v * yx;
+    p.y[i] = oy + 0.5f + u * xy + v * yy;
+    p.top = fminf(p.top, p.y[i]); p.bottom = fmaxf(p.bottom, p.y[i]);
+  }
+}
+
+// Preenche um polígono já na tela por varredura (par-ímpar), sobrescrevendo o fundo:
+// 4 sublinhas por linha e cobertura fracionária nas pontas suavizam as bordas.
+static void fill_poly(uint16_t *buf, int y0, int rows, const Poly &p, Color c) {
+  if (p.bottom < y0 || p.top > y0 + rows) return;
+  struct { float top, bottom, x, slope; } edges[96];  // só as arestas que passam pela faixa
+  int n_edges = 0;
+  for (int i = 0, j = p.n - 1; i < p.n; j = i++) {
+    const bool down = p.y[j] < p.y[i];
+    const float top = down ? p.y[j] : p.y[i], bottom = down ? p.y[i] : p.y[j];
+    if (bottom <= y0 || top >= y0 + rows || top == bottom) continue;
+    const float slope = (p.x[i] - p.x[j]) / (p.y[i] - p.y[j]);
+    edges[n_edges++] = {top, bottom, p.x[i] - p.y[i] * slope, slope};
+  }
+  // Por linha: edge[x] é a cobertura das pontas; step[x], a variação do miolo.
+  // 256 = coberto. Os dois voltam a zero depois de pintar a linha.
+  static int16_t scratch[portNUM_PROCESSORS][2][N + 2];  // um par por núcleo
+  int16_t *const edge = scratch[xPortGetCoreID()][0], *const step = scratch[xPortGetCoreID()][1];
+  const uint16_t solid = __builtin_bswap16((uint16_t)((((int)c.r >> 3) << 11) | (((int)c.g >> 2) << 5) | ((int)c.b >> 3)));
+  const int first = max(y0, (int)floorf(p.top)), last = min(y0 + rows - 1, (int)ceilf(p.bottom));
+  for (int y = first; y <= last; y++) {
+    int left = N, right = -1;
+    for (int k = 0; k < 4; k++) {
+      const float sy = y + (k + 0.5f) / 4.f;
+      float cross[32];
+      int n = 0;
+      for (int i = 0; i < n_edges && n < 32; i++) {
+        if (sy < edges[i].top || sy >= edges[i].bottom) continue;
+        const float x = edges[i].x + sy * edges[i].slope;
+        int at = n++;  // insere em ordem
+        while (at > 0 && cross[at - 1] > x) { cross[at] = cross[at - 1]; at--; }
+        cross[at] = x;
+      }
+      for (int i = 0; i + 1 < n; i += 2) {
+        const float a = constrain(cross[i], 0.f, (float)N), b = constrain(cross[i + 1], 0.f, (float)N);
+        const int ia = (int)a, ib = (int)b;
+        left = min(left, ia); right = max(right, ib);
+        if (ia == ib) { edge[ia] += (int16_t)((b - a) * 64.f + 0.5f); continue; }
+        edge[ia] += (int16_t)((ia + 1 - a) * 64.f + 0.5f);
+        edge[ib] += (int16_t)((b - ib) * 64.f + 0.5f);
+        step[ia + 1] += 64;
+        step[ib] -= 64;
+      }
+    }
+    uint16_t *row = buf + (y - y0) * N;
+    int inside = 0;
+    for (int x = left; x <= right; x++) {
+      inside += step[x];
+      const int cov = inside + edge[x];
+      step[x] = edge[x] = 0;
+      if (cov <= 0 || x >= N) continue;
+      if (cov >= 256) row[x] = solid;
+      else blend_over(row + x, c.r, c.g, c.b, cov / 256.f);
+    }
+  }
+}
+
+// retângulo de cantos redondos, em coordenadas lógicas
+static void round_poly(Poly &out, float cx, float cy, float hw, float hh, float r) {
+  out.n = 0;
+  for (int corner = 0; corner < 4; corner++) {
+    const float sx = corner == 0 || corner == 3 ? 1 : -1, sy = corner < 2 ? 1 : -1;
+    for (int i = 0; i <= 5; i++) {
+      const float a = (corner + i / 5.f) * PI / 2.f;
+      out.x[out.n] = cx + sx * (hw - r) + cosf(a) * r;
+      out.y[out.n] = cy + sy * (hh - r) + sinf(a) * r;
+      out.n++;
+    }
+  }
+}
+
+// contorno de um caminho aberto (até 48 pontos) como um polígono só
+static void outline_poly(Poly &out, const float *x, const float *y, int n, float half_width) {
+  out.n = 2 * n;
+  for (int i = 0; i < n; i++) {
+    const int a = max(i - 1, 0), b = min(i + 1, n - 1);
+    const float dx = x[b] - x[a], dy = y[b] - y[a], k = half_width / sqrtf(dx * dx + dy * dy);
+    out.x[i] = x[i] - dy * k; out.y[i] = y[i] + dx * k;
+    out.x[2 * n - 1 - i] = x[i] + dy * k; out.y[2 * n - 1 - i] = y[i] - dx * k;
+  }
+}
+
 // Anel na borda redonda: cabeça brilhante girando com cauda que desvanece.
 // Os pixels do anel (posição, ângulo, cobertura) são calculados uma vez no boot;
 // a cada quadro só se compara o ângulo de cada pixel com o da cabeça.
@@ -200,6 +302,15 @@ static void draw_ring_arc(uint16_t *buf, int y0, int rows, float sweep, float al
 }
 
 // ---------------------------------------------------------------- texto
+static void fill_rect(uint16_t *buf, int y0, int rows, int x, int y, int w, int h, uint16_t pixel) {
+  int ax, ay, bx, by;
+  logical_to_screen(x, y, ax, ay);
+  logical_to_screen(x + w - 1, y + h - 1, bx, by);
+  const int left = max(min(ax, bx), 0), right = min(max(ax, bx), N - 1);
+  for (int sy = max(y0, min(ay, by)); sy <= min(y0 + rows - 1, max(ay, by)); sy++)
+    for (int sx = left; sx <= right; sx++) buf[(sy - y0) * N + sx] = pixel;
+}
+
 // Fonte 5x7 clássica (ASCII 32..126): 5 colunas, bit 0 = linha de cima.
 static const uint8_t FONT[95][5] = {
   {0x00,0x00,0x00,0x00,0x00},{0x00,0x00,0x5F,0x00,0x00},{0x00,0x07,0x00,0x07,0x00},{0x14,0x7F,0x14,0x7F,0x14},
@@ -235,16 +346,23 @@ static void draw_text(uint16_t *buf, int y0, int rows, const char *s, float cx, 
   const int cw = 6 * S;
   int n = min((int)strlen(s), (int)(maxw / cw));
   if (n <= 0) return;
-  float x0 = roundf(cx - (n * cw - S) / 2.f);
-  draw_sdf(buf, y0, rows, x0, top, x0 + n * cw, top + 7 * S, c, alpha, [&](float x, float y) {
-    int px = (int)floorf(x - x0), py = (int)floorf(y - top);
-    if (px < 0 || py < 0 || px >= n * cw || py >= 7 * S) return 2.f;
-    int col = (px % cw) / S;
-    if (col >= 5) return 1.f;
-    uint8_t ch = (uint8_t)s[px / cw];
+  const int x0 = (int)roundf(cx - (n * cw - S) / 2.f), y_top = (int)roundf(top);
+  uint16_t pixel = 0;
+  blend_max(&pixel, c.r * alpha, c.g * alpha, c.b * alpha);
+  for (int i = 0; i < n; i++) {
+    uint8_t ch = (uint8_t)s[i];
     if (ch < 32 || ch > 126) ch = '?';
-    return (FONT[ch - 32][col] >> (py / S)) & 1 ? -1.f : 1.f;
-  });
+    for (int col = 0; col < 5; col++) {
+      const uint8_t bits = FONT[ch - 32][col];
+      for (int from = 0; from < 7;) {  // cada trecho vertical aceso é um retângulo
+        if (!(bits >> from & 1)) { from++; continue; }
+        int to = from;
+        while (to < 7 && (bits >> to & 1)) to++;
+        fill_rect(buf, y0, rows, x0 + i * cw + col * S, y_top + from * S, S, (to - from) * S, pixel);
+        from = to;
+      }
+    }
+  }
 }
 
 // ícone de Wi-Fi: ponto + 3 arcos de 90° abertos para cima, cada um com sua opacidade
