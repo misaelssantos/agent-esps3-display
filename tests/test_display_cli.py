@@ -1,5 +1,5 @@
 """Testes dos clientes da skill (display.py e display.sh) contra um servidor local."""
-import json, os, shutil, subprocess, sys, tempfile, threading, unittest
+import json, os, re, shutil, subprocess, sys, tempfile, threading, unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 SCRIPTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "skills", "agent-display", "scripts")
@@ -88,6 +88,17 @@ class PythonCli(Cli, unittest.TestCase):
 @unittest.skipUnless(shutil.which("sh") and shutil.which("curl"), "precisa de sh e curl")
 class ShellCli(Cli, unittest.TestCase):
     command = [shutil.which("sh") or "sh", os.path.join(SCRIPTS, "display.sh").replace("\\", "/")]
+
+
+class SkillExamples(unittest.TestCase):
+    def test_every_state_example_identifies_the_agent(self):
+        with open(os.path.join(SCRIPTS, "..", "SKILL.md"), encoding="utf-8") as f:
+            blocks = re.findall(r"```(?:bash|powershell)\n(.*?)```", f.read(), re.S)
+        commands = [c for b in blocks for c in re.sub(r"[\\`]\n", " ", b).splitlines()]
+        examples = [c for c in commands if '"estado":' in c
+                    or re.search(r"display\.(py|sh) (?!imagem|status)", c)]
+        self.assertGreater(len(examples), 5)
+        self.assertEqual([c for c in examples if "harness" not in c or "agente" not in c], [])
 
 
 if __name__ == "__main__":

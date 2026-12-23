@@ -90,11 +90,11 @@ target: host, service, URL, job), which appears under the eyes.
 | `monitoring.target.recovered` | `recuperado` | Green ring closes around, the X turns into happy bouncing eyes with sparkles | ~4 s, then `ocioso` |
 
 ```bash
-python scripts/display.py monitoring.target.down api.example.com
-python scripts/display.py erro "checkout: 12 novos erros"
-python scripts/display.py recuperado api.example.com
+python scripts/display.py --harness "<harness>" --agente monitor monitoring.target.down api.example.com
+python scripts/display.py --harness "<harness>" --agente monitor erro "checkout: 12 novos erros"
+python scripts/display.py --harness "<harness>" --agente monitor recuperado api.example.com
 curl -s -m 2 -X POST "http://<ip>/estado" -H 'Content-Type: application/json' \
-  -d '{"estado":"monitoring.target.down","alvo":"api.example.com"}'
+  -d '{"estado":"monitoring.target.down","alvo":"api.example.com","harness":"<harness>","agente":"monitor"}'
 ```
 
 - `alvo` is optional and works with any state. Keep it short: up to 16 characters show large, up
@@ -193,24 +193,25 @@ The clock uses the device's network-synchronized local time (Fortaleza by defaul
 Preferred (stdlib Python, works on Windows/macOS/Linux; paths relative to this skill folder):
 
 ```bash
-python scripts/display.py processando     # exit 0 even if unreachable; -v explains on stderr
-sh scripts/display.sh feliz               # curl version, same caching
+python scripts/display.py --harness "<harness>" --agente "<agente>" processando   # exit 0 even if unreachable; -v explains on stderr
+sh scripts/display.sh --harness "<harness>" --agente "<agente>" feliz          # curl version, same caching
 ```
 
 `display.py` exits 2 for unknown state names.
 
-bash / curl (replace `<ip>` with the IP from the check):
+bash / curl (replace `<ip>` with the IP from the check, and `<harness>` and `<agente>` with your own
+identity from section 2, in every example):
 
 ```bash
 curl -s -m 2 -X POST "http://<ip>/estado" \
-  -H 'Content-Type: application/json' -d '{"estado":"processando"}' >/dev/null 2>&1 || true
+  -H 'Content-Type: application/json' -d '{"estado":"processando","harness":"<harness>","agente":"<agente>"}' >/dev/null 2>&1 || true
 ```
 
 PowerShell:
 
 ```powershell
 try { Invoke-RestMethod -Method Post -Uri 'http://<ip>/estado' -ContentType 'application/json' `
-        -Body '{"estado":"processando"}' -TimeoutSec 2 | Out-Null } catch {}
+        -Body '{"estado":"processando","harness":"<harness>","agente":"<agente>"}' -TimeoutSec 2 | Out-Null } catch {}
 ```
 
 ## API reference

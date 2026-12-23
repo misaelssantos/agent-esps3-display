@@ -207,6 +207,18 @@ constexpr bool alert_covers_every_agent() {
   return !list.alert();
 }
 
+// Um agente fora do ar não pode fechar o painel nem impedir a sacudida quando a tela é de outro.
+constexpr bool hidden_alert_is_not_on_screen() {
+  Agents list;
+  send(list, ST_DOWN, "A", 0);
+  assert(list.visible_alert());
+  send(list, THINKING, "B", 1);
+  assert(!Agents::alerting(list.current().state) && !list.visible_alert() && list.alert());
+  assert(Agents::alerting(ST_DOWN) && Agents::alerting(ST_ERROR) && Agents::alerting(ST_RECOVERED));
+  list.next();
+  return list.visible_alert();
+}
+
 static_assert(starts_with_placeholder(), "o estado inicial nao conta como agente");
 static_assert(blank_identity_is_anonymous(), "identificacao vazia e o agente anonimo");
 static_assert(aliases_and_case(), "apelidos e maiusculas do harness");
@@ -225,3 +237,4 @@ static_assert(ninth_replaces_oldest_even_if_visible(), "limite de oito agentes")
 static_assert(works_across_millis_wrap(), "volta do contador de milissegundos");
 static_assert(tap_and_local_state(), "toque e estado local");
 static_assert(alert_covers_every_agent(), "alerta de qualquer agente");
+static_assert(hidden_alert_is_not_on_screen(), "alerta so do agente na tela");

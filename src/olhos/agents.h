@@ -127,7 +127,9 @@ class Agents {
   constexpr const Agent &at(int i) const { return list[i]; }
   constexpr int visible() const { return shown; }
   constexpr const Agent &current() const { return size ? list[shown] : initial; }
-  constexpr bool alert() const {
+  static constexpr bool alerting(State s) { return s == ST_DOWN || passing(s); }
+  constexpr bool visible_alert() const { return alerting(current().state); }
+  constexpr bool alert() const {  // de qualquer agente
     if (!size) return alerting(initial.state);
     for (int i = 0; i < size; ++i)
       if (alerting(list[i].state)) return true;
@@ -141,7 +143,6 @@ class Agents {
   uint32_t last_tick = 0, turn = 0, queued = 0;
 
   static constexpr bool passing(State s) { return s == ST_ERROR || s == ST_RECOVERED; }
-  static constexpr bool alerting(State s) { return s == ST_DOWN || passing(s); }
   constexpr Agent &visible_agent() { return size ? list[shown] : initial; }
 
   constexpr void show(int i) {

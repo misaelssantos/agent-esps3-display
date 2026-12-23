@@ -1064,7 +1064,6 @@ static void handle_touch(bool touching, display::Point raw, bool screen_clock) {
   was_touching = touching;
 }
 
-static bool alert_active() { return agents.alert(); }
 
 // ---------------------------------------------------------------- comandos
 // Mesmo vocabulário para serial e rede: nome do estado, 1..8, nome de evento de
@@ -1138,7 +1137,7 @@ static bool net_set_state(const Command &c, const Agent *&agent, String &msg) {
   if (ok) {
     auto_cycle = false;  // a partir do primeiro comando, quem manda é o agente
     last_activity = millis();
-    if (alert_active()) settings_panel.close();
+    if (Agents::alerting(agent->state)) settings_panel.close();
   }
   return ok;
 }
@@ -1218,7 +1217,7 @@ void loop() {
     read_power();
     if (panel_open && settings_panel.page() == display::SettingsPage::Battery) panel_dirty = true;
   }
-  const bool blocks_shake = touching || panel_open || img_active || alert_active();
+  const bool blocks_shake = touching || panel_open || img_active || agents.visible_alert();
   if (blocks_shake) shake_reaction.cancel();
   if (accel_ready && now_ms - last_sample >= 25) {
     last_sample = now_ms;
@@ -1244,7 +1243,7 @@ void loop() {
   update(dt);
   const time_t epoch = time(nullptr);
   const bool clock_visible = display::clock_due(settings, last_activity, now_ms,
-        touching || img_active || panel_open || alert_active() || dizzy, epoch >= 1704067200);
+        touching || img_active || panel_open || agents.alert() || dizzy, epoch >= 1704067200);
   if (img_active) {
     if (!img_drawn) { render_image(); img_drawn = true; }
     else delay(10);
