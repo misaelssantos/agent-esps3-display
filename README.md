@@ -129,7 +129,9 @@ curl -X POST http://olhos.local/estado -H 'Content-Type: application/json' \
 O nome do agente aparece embaixo do rosto; sem ele, aparece o harness, se não tiver rosto próprio.
 Os dois campos têm até 24 caracteres e perdem os acentos.
 
-Com mais de um agente, eles se revezam a cada 6 s, com um pontinho para cada um embaixo. Quem envia
+Com mais de um agente, eles se revezam a cada 6 s, com um pontinho para cada um embaixo. Enquanto
+algum trabalha, espera ou está em alerta, quem está `feliz` ou `ocioso` aparece uma vez e sai do
+rodízio; o toque ainda passa por todos. Quem envia
 um estado aparece na hora, mas `erro` e `recuperado` terminam a animação antes de dar a vez. Um
 agente sai após 30 minutos sem enviar nada, a menos que esteja em `fora_do_ar`. Cabem 8: o nono
 substitui o que está quieto há mais tempo. A lista não sobrevive a uma reinicialização da placa.

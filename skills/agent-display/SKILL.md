@@ -71,7 +71,9 @@ Instead of the options, you can set `AGENT_DISPLAY_HARNESS` and `AGENT_DISPLAY_A
 
 - `claude` and `hermes-agent` have their own faces. Any other harness shows the robot eyes: nothing fails.
 - The agent name appears small at the bottom. Up to 24 characters; accents are removed.
-- With more than one agent, they take turns of 6 s, with one dot per agent at the bottom. A new state
+- With more than one agent, they take turns of 6 s, with one dot per agent at the bottom. While any
+  agent is busy, those in `feliz` or `ocioso` show once and then leave the rotation, so send `feliz` or
+  `ocioso` when you finish. A new state
   shows right away, so never resend a state just to stay on screen.
 - Your state only replaces your own: it does not clear another agent's.
 - An agent that sends nothing for 30 minutes leaves the screen (unless it is `fora_do_ar`) and comes

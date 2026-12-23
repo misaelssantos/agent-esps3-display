@@ -108,12 +108,14 @@ class Agents {
       finished = true;
     }
     if (size > 1 && !passing(agent.state) && (turn >= turn_ms || (finished && first_pending() >= 0))) {
-      next();
-      return true;
+      const int i = next_in_turn();
+      changed |= i != shown;
+      show(i);
     }
     return changed || finished;
   }
 
+  // Toque: passa por todos, inclusive quem está fora da vez.
   constexpr void next() {
     if (size < 2) return;
     const int waiting = first_pending();
@@ -143,6 +145,7 @@ class Agents {
   uint32_t last_tick = 0, turn = 0, queued = 0;
 
   static constexpr bool passing(State s) { return s == ST_ERROR || s == ST_RECOVERED; }
+  static constexpr bool resting(State s) { return s == IDLE || s == HAPPY; }
   constexpr Agent &visible_agent() { return size ? list[shown] : initial; }
 
   constexpr void show(int i) {
@@ -168,6 +171,17 @@ class Agents {
     for (int i = 0; i < size; ++i)
       if (list[i].pending && (best < 0 || list[i].pending < list[best].pending)) best = i;
     return best;
+  }
+
+  // Quem ainda não apareceu vem antes. Depois, enquanto alguém trabalha, quem terminou perde a vez.
+  constexpr int next_in_turn() const {
+    const int waiting = first_pending();
+    if (waiting >= 0) return waiting;
+    for (int k = 1; k <= size; ++k) {
+      const int i = (shown + k) % size;
+      if (!resting(list[i].state)) return i;
+    }
+    return (shown + 1) % size;
   }
 
   // Agente há mais tempo sem comandos; com keep_down, ignora quem está fora do ar.
