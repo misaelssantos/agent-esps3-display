@@ -5,7 +5,8 @@ description: Use when a physical ESP32 robot-eyes display should show agent stat
 
 # agent-display
 
-A small round AMOLED screen (ESP32-S3) on the user's desk shows animated robot eyes.
+A small round AMOLED screen (ESP32-S3) on the user's desk shows animated robot eyes, or a face of its
+own for some agents (Claude and Hermes). Several agents can share it.
 You can change its expression with one HTTP call so the user sees, at a glance, what you are doing.
 This is purely cosmetic: it must never slow down, block or fail the user's task.
 
@@ -29,7 +30,7 @@ Manual equivalent:
 curl -s -m 5 -w '\n%{remote_ip}\n' "${AGENT_DISPLAY_URL:-http://olhos.local}/estado"
 ```
 
-Expected: `{"estado":"ocioso","alvo":"","estados":["ocioso","aguardando","processando","feliz","confuso","fora_do_ar","erro","recuperado"]}`
+Expected: `{"agentes":[],"estado":"ocioso","alvo":"","harness":"","agente":"","estados":["ocioso","aguardando","processando","feliz","confuso","fora_do_ar","erro","recuperado"]}`
 followed by the board's IP. If you are not using the script, remember that IP and use
 `http://<ip>` as the base URL for the rest of the session.
 
@@ -49,6 +50,32 @@ State names are Portuguese; they are the API values. Send exactly these strings.
 | Task finished successfully | `feliz` (optionally `ocioso` later, e.g. at the next idle moment) |
 | Error, blocked, unsure how to proceed, tests failing, task aborted | `confuso` |
 | Idle, nothing to do, end of session | `ocioso` |
+
+### Identify yourself
+
+Add who you are to **every** state you send, always with the same values. Both fields are optional;
+without them you appear as an anonymous agent with the robot eyes.
+
+| Field | Value |
+|---|---|
+| `harness` | The program you run in, lowercase: `claude` for Claude Code, `hermes-agent` for Hermes Agent, otherwise its own name (`kiro`, `openbot`...) |
+| `agente` | Your agent or profile name, such as `marketing` or `agente pessoal`; `default` if you have none |
+
+```bash
+python scripts/display.py --harness claude --agente default processando
+curl -s -m 2 -X POST "http://<ip>/estado" -H 'Content-Type: application/json' \
+  -d '{"estado":"processando","harness":"claude","agente":"default"}'
+```
+
+Instead of the options, you can set `AGENT_DISPLAY_HARNESS` and `AGENT_DISPLAY_AGENT`.
+
+- `claude` and `hermes-agent` have their own faces. Any other harness shows the robot eyes: nothing fails.
+- The agent name appears small at the bottom. Up to 24 characters; accents are removed.
+- With more than one agent, they take turns of 6 s, with one dot per agent at the bottom. A new state
+  shows right away, so never resend a state just to stay on screen.
+- Your state only replaces your own: it does not clear another agent's.
+- An agent that sends nothing for 30 minutes leaves the screen (unless it is `fora_do_ar`) and comes
+  back with its next state. Up to 8 agents fit.
 
 ## 3. Monitoring events
 
@@ -73,14 +100,15 @@ curl -s -m 2 -X POST "http://<ip>/estado" -H 'Content-Type: application/json' \
 - `alvo` is optional and works with any state. Keep it short: up to 16 characters show large, up
   to ~25 smaller, longer names are cut and end in `..`. Accents are shown without the accent; other
   non-ASCII characters become `?`.
-- Only one target is shown at a time: the last one sent. If several are down, send the most
+- Each agent shows one target at a time: the last one it sent. If several are down, send the most
   important one, or a summary such as `3 alvos fora`.
 - `fora_do_ar` stays on screen on purpose. When the target comes back, send `recuperado` (or
-  `monitoring.target.recovered`) with the same `alvo`.
-- An `erro` alert comes back to whatever was on screen before, so it never hides a target that is
-  still down.
+  `monitoring.target.recovered`) with the same `alvo`, `harness` and `agente`.
+- After an `erro` alert, your agent returns to the state it had before, so it never hides a target that
+  is still down.
 - These events are about systems you monitor, not about your own work: keep using section 2 for
-  your own status. A monitoring event wins over your own status while it lasts.
+  your own status. If you do both, send monitoring events with a different `agente` (for example
+  `monitor`), so your own status does not replace a target that is still down.
 
 ## 4. Rules
 
@@ -152,7 +180,7 @@ curl -fsS -m 5 -X POST "$base/configuracoes" -H 'Content-Type: application/json'
 
 Both responses include the settings and read-only `rotacao_atual` (degrees), `rotacao_auto_disponivel`, `hora_sincronizada`, and `relogio_visivel`. Do not send those read-only fields back in a POST. Invalid fields or values return **400** and leave every setting unchanged. A **404** means the route isn't present in the installed firmware; **503** when enabling `"auto"` means use a manual angle.
 
-The clock uses the device's network-synchronized local time (Fortaleza by default). A tap or state command wakes the eyes, and monitoring alerts and temporary images take priority. In automatic rotation, a stable tilt changes the orientation; when the display lies flat, it keeps its last angle. Use a manual angle to lock it.
+The clock uses the device's network-synchronized local time (Fortaleza by default). With several agents, a tap shows the next one. A tap or state command wakes the eyes, and monitoring alerts and temporary images take priority. In automatic rotation, a stable tilt changes the orientation; when the display lies flat, it keeps its last angle. Use a manual angle to lock it.
 
 ### Testing the accelerometer
 
@@ -189,9 +217,9 @@ try { Invoke-RestMethod -Method Post -Uri 'http://<ip>/estado' -ContentType 'app
 
 | Request | Effect |
 |---|---|
-| `GET /estado` | Current state and the list of valid states |
-| `POST /estado` with JSON `{"estado":"<name>","alvo":"<optional target>"}` | Set state (or monitoring event name) → 200 `{"ok":true,...}`, unknown → 400 `{"ok":false,"erro":"..."}` |
-| `GET /estado?set=<name>&alvo=<target>` | Same as POST (browser shortcut) |
+| `GET /estado` | Agent on screen (`estado`, `alvo`, `harness`, `agente`), every agent in `agentes`, and the list of valid states |
+| `POST /estado` with JSON `{"estado":"<name>","alvo":"<optional target>","harness":"<optional>","agente":"<optional>"}` | Set state (or monitoring event name) → 200 `{"ok":true,...}`, unknown → 400 `{"ok":false,"erro":"..."}` |
+| `GET /estado?set=<name>&alvo=<target>&harness=<h>&agente=<a>` | Same as POST (browser shortcut) |
 | `POST /imagem` with a JPEG body, `Content-Type: image/jpeg`, optional `X-Segundos: <n>` | Show the image for n seconds (default 5) or until another action |
 | `GET /configuracoes` / `POST /configuracoes` | Read / partially update persistent display settings (section 6) |
 

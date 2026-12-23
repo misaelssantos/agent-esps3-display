@@ -3,6 +3,8 @@
 # Usage: display.sh status   |   display.sh <estado> [alvo]
 #        estado: ocioso|aguardando|processando|feliz|confuso|fora_do_ar|erro|recuperado
 #                or monitoring.target.down|monitoring.errors.new|monitoring.target.recovered
+#        [--harness <h>] [--agente <a>]   who is speaking (claude, hermes-agent, kiro... and the agent
+#                name); defaults: $AGENT_DISPLAY_HARNESS and $AGENT_DISPLAY_AGENT
 #        display.sh imagem <arquivo.jpg> [segundos]   (baseline JPEG, ideally 466x466, max 512 KB)
 # Base URL: $AGENT_DISPLAY_URL (default http://olhos.local). mDNS can be slow, so the IP that
 # curl connected to is cached in ${TMPDIR:-/tmp}/agent-display.ip and reused (re-resolved once
@@ -25,19 +27,30 @@ req() {
   fi
 }
 
+HARNESS="$AGENT_DISPLAY_HARNESS"; AGENTE="$AGENT_DISPLAY_AGENT"
+N=$#   # separa as opções dos argumentos, em qualquer posição
+while [ "$N" -gt 0 ]; do
+  case "$1" in
+    --harness|--agente)
+      [ "$N" -ge 2 ] || { echo "$1 needs a value" >&2; exit 2; }
+      if [ "$1" = --harness ]; then HARNESS="$2"; else AGENTE="$2"; fi
+      shift 2; N=$((N - 2)) ;;
+    *) set -- "$@" "$1"; shift; N=$((N - 1)) ;;
+  esac
+done
+
+field() {   # ,"nome":"valor" com \ e " escapados; nada se o valor for vazio
+  [ -z "$2" ] || printf ',"%s":"%s"' "$1" "$(printf '%s' "$2" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+}
+
 case "$1" in
   status) T=5; JSON="" ;;
   ocioso|aguardando|processando|feliz|confuso|fora_do_ar|erro|recuperado|monitoring.target.down|monitoring.errors.new|monitoring.target.recovered)
     T=2
-    if [ -n "$2" ]; then
-      A=$(printf '%s' "$2" | sed 's/\\/\\\\/g; s/"/\\"/g')   # escapa \ e " para JSON
-      JSON="{\"estado\":\"$1\",\"alvo\":\"$A\"}"
-    else
-      JSON="{\"estado\":\"$1\"}"
-    fi ;;
+    JSON="{\"estado\":\"$1\"$(field alvo "$2")$(field harness "$HARNESS")$(field agente "$AGENTE")}" ;;
   imagem) [ -f "$2" ] || { echo "imagem: arquivo nao encontrado: $2" >&2; exit 2; }
           T=8; IMG="$2"; SECS="$3"; JSON="-" ;;
-  *) echo "usage: display.sh status | <estado> [alvo] | imagem <arquivo> [segundos]" >&2; exit 2 ;;
+  *) echo "usage: display.sh status | <estado> [alvo] [--harness h] [--agente a] | imagem <arquivo> [segundos]" >&2; exit 2 ;;
 esac
 
 OUT=""
@@ -51,5 +64,5 @@ if [ -z "$OUT" ]; then [ "$1" = status ] && exit 1; exit 0; fi
 
 IP=$(printf '%s\n' "$OUT" | tail -n 1)
 [ -n "$IP" ] && printf '%s %s\n' "$HOST" "$IP" > "$CACHE"
-[ "$1" = status ] && printf '%s\n' "$OUT" | sed -n 's/.*"estado": *"\([a-z]*\)".*/\1/p'
+[ "$1" = status ] && printf '%s\n' "$OUT" | sed -n 's/.*"estado": *"\([a-z_]*\)".*/\1/p'
 exit 0
