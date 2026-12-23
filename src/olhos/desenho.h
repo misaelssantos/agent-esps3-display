@@ -73,10 +73,21 @@ static inline float brow_sdf(const BrowShape &b, float px, float py) {
   return sqrtf(dx * dx + dy * dy) - b.th;
 }
 
+// mistura por cima do que já está no buffer (serve para cor escura sobre clara)
+static inline void blend_over(uint16_t *p, float r, float g, float b, float cov) {
+  uint16_t e = __builtin_bswap16(*p);
+  int er = e >> 11, eg = (e >> 5) & 63, eb = e & 31;
+  int nr = (int)(er + (r * (31.f / 255.f) - er) * cov + 0.5f);
+  int ng = (int)(eg + (g * (63.f / 255.f) - eg) * cov + 0.5f);
+  int nb = (int)(eb + (b * (31.f / 255.f) - eb) * cov + 0.5f);
+  *p = __builtin_bswap16((uint16_t)((nr << 11) | (ng << 5) | nb));
+}
+
 // desenha uma forma (sdf em coordenadas lógicas) limitada ao retângulo lógico
-// [lx0,lx1]x[ly0,ly1], apenas nas linhas da faixa atual
-template <typename F>
-static void draw_sdf(uint16_t *buf, int y0, int rows, float lx0, float ly0, float lx1, float ly1,
+// [lx0,lx1]x[ly0,ly1], apenas nas linhas da faixa atual.
+// OVER: sobrescreve o fundo; senão, combina pelo máximo (só clareia).
+template <bool OVER, typename F>
+static void blit_sdf(uint16_t *buf, int y0, int rows, float lx0, float ly0, float lx1, float ly1,
                      Color c, float alpha, F sdf) {
   int ax, ay, bx, by;
   logical_to_screen((int)floorf(lx0) - 1, (int)floorf(ly0) - 1, ax, ay);
@@ -105,10 +116,21 @@ static void draw_sdf(uint16_t *buf, int y0, int rows, float lx0, float ly0, floa
         continue;
       }
       cov = fminf(cov, 1.f) * alpha;
-      blend_max(row + sx, c.r * cov, c.g * cov, c.b * cov);
+      if (OVER) blend_over(row + sx, c.r, c.g, c.b, cov);
+      else blend_max(row + sx, c.r * cov, c.g * cov, c.b * cov);
       sx++;
     }
   }
+}
+template <typename F>
+static void draw_sdf(uint16_t *buf, int y0, int rows, float lx0, float ly0, float lx1, float ly1,
+                     Color c, float alpha, F sdf) {
+  blit_sdf<false>(buf, y0, rows, lx0, ly0, lx1, ly1, c, alpha, sdf);
+}
+template <typename F>
+static void paint_sdf(uint16_t *buf, int y0, int rows, float lx0, float ly0, float lx1, float ly1,
+                      Color c, float alpha, F sdf) {
+  blit_sdf<true>(buf, y0, rows, lx0, ly0, lx1, ly1, c, alpha, sdf);
 }
 
 // Anel na borda redonda: cabeça brilhante girando com cauda que desvanece.

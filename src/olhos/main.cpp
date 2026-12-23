@@ -26,6 +26,7 @@
 #include "display_settings.h"
 #include "jpeg_decoder.h"
 #include "rede.h"
+#include "rosto_clawd.h"
 #include "shake_reaction.h"
 
 using namespace display;
@@ -430,7 +431,6 @@ static void draw_net(uint16_t *buf, int y0, int rows) {
 
   // log: últimas 3 linhas, a mais nova em destaque
   const int S = 2, TOP = 342, LH = 20;
-  if (y0 + rows < TOP || y0 > TOP + 3 * LH) return;
   const char *lines[3];
   int n = rede_log_lines(lines, 3);
   for (int i = 0; i < n; i++) {
@@ -533,7 +533,7 @@ static void glitch_strip(uint16_t *buf, int y0, int rows) {
 static void draw_label(uint16_t *buf, int y0, int rows, const char *label, float top, int max_scale,
                        Color c, float alpha) {
   const float R = 196.f;  // por dentro do anel da borda
-  if (!label[0] || alpha < 0.01f || y0 + rows < top || y0 > top + 7 * max_scale) return;
+  if (!label[0] || alpha < 0.01f) return;  // draw_text corta por faixa, já com a rotação
   auto fit = [&](int k) {
     float dy = top + 7 * k - N / 2.f;
     return (int)((2.f * sqrtf(fmaxf(R * R - dy * dy, 0.f)) - 8.f) / (6 * k));
@@ -596,8 +596,12 @@ static void draw_effects(uint16_t *buf, int y0, int rows) {
       return sqrtf((x - cx) * (x - cx) + (y - dy0) * (y - dy0)) - 10.f;
     });
   }
+}
+
+static void draw_sparkles(uint16_t *buf, int y0, int rows) {
+  const float cx = N / 2.f;
   if (fx_spark_t >= 0) {  // brilhos estourando em volta
-    static const int16_t SPOTS[6][2] = {{-175, -95}, {-40, -150}, {150, -120}, {185, 40}, {-170, 70}, {40, 140}};
+    static const int16_t SPOTS[6][2] = {{-175, -95}, {-40, -150}, {150, -120}, {185, 40}, {-170, 70}, {168, 92}};
     float fade = 1.f - smooth01((fx_spark_t - 3.2f) / 0.6f);
     for (int i = 0; i < 6; i++) {
       float ti = fx_spark_t - (1.25f + i * 0.12f);
@@ -628,6 +632,15 @@ static void render(float dizzy_t) {
   }
   glitch_seed++;
   Color col = draw_col;
+  // tontura e comemoração do Wi-Fi usam sempre os olhos
+  const Agent &agent = agents.current();
+  const FaceKind face = dizzy_t >= 0.f || celebrating ? FaceKind::Default : face_for(agent.harness);
+  if (face == FaceKind::Clawd) {
+    const Mood mood = make_mood(state, state_t, brand_color(agent.harness));
+    clawd_prepare(mood);
+    col = brand_color(agent.harness);  // anel de processamento
+    fx_text_col = mood.col;
+  }
   for (int y0 = 0; y0 < LCD_H; y0 += STRIP) {
     int rows = min(STRIP, LCD_H - y0);
     xSemaphoreTake(free_bufs, portMAX_DELAY);
@@ -638,7 +651,8 @@ static void render(float dizzy_t) {
     if (dizzy_t < 0.f && cur.ring > 0.01f) draw_ring(buf, y0, rows, ring_head, cur.ring, col);
     if (fx_ring_alpha > 0.01f) draw_ring_arc(buf, y0, rows, fx_ring_sweep, fx_ring_alpha, fx_ring_col);
     if (state == ST_RECOVERED && state_t < 0.7f) draw_ring_arc(buf, y0, rows, 1.f, 0.35f, C_RED);
-    for (int i = 0; i < 2; i++) {
+    if (face == FaceKind::Clawd) clawd_draw(buf, y0, rows);
+    else for (int i = 0; i < 2; i++) {
       const EyeShape &e = eyes[i];
       if (e.hw > 0)
         draw_sdf(buf, y0, rows, e.cx - e.hw, e.cy - e.hh, e.cx + e.hw, e.cy + e.hh, col, 1.f,
@@ -649,7 +663,8 @@ static void render(float dizzy_t) {
                  fmaxf(b.ax, b.bx) + b.th, fmaxf(b.ay, b.by) + b.th, col, b.alpha,
                  [&b](float x, float y) { return brow_sdf(b, x, y); });
     }
-    draw_effects(buf, y0, rows);
+    if (face == FaceKind::Default) draw_effects(buf, y0, rows);
+    draw_sparkles(buf, y0, rows);
     if (dizzy_t >= 0.f) for (const Star &s : stars)
       draw_sdf(buf, y0, rows, s.x - s.reach, s.y - s.reach, s.x + s.reach, s.y + s.reach, C_SPARK, s.alpha,
                [&s](float x, float y) { return fminf(brow_sdf(s.a, x, y), brow_sdf(s.b, x, y)); });
