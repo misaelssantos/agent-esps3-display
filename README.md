@@ -87,10 +87,11 @@ troca automática começa desligada: quem manda é o agente.
 
 Em qualquer modo:
 
-- **Toque na tela**: pula para o próximo estado, ou volta do relógio para os olhos
+- **Toque na tela**: pula para o próximo estado (ou para o próximo agente, se houver mais de um), ou volta do relógio para os olhos
 - **Deslize do topo para baixo**: abre os ajustes de brilho, relógio e orientação
 - **Serial (115200)**: digite o nome do estado (ou `1`..`8`), opcionalmente seguido do nome do
-  alvo (`fora_do_ar api.exemplo.com`), ou `auto` (liga/desliga a troca automática) e Enter
+  alvo (`fora_do_ar api.exemplo.com`), ou `auto` (liga/desliga a troca automática) e Enter.
+  `@hermes-agent/marketing processando` identifica o agente
 
 ## API HTTP
 
@@ -101,14 +102,39 @@ do evento de monitoração (`monitoring.target.down`, `monitoring.errors.new`,
 | Método e rota | Corpo / parâmetro | Resposta |
 |---|---|---|
 | `GET /` | | Ajuda em texto puro |
-| `GET /estado` | | `{"estado":"ocioso","alvo":"","estados":[...]}` |
-| `POST /estado` | `{"estado":"processando"}` ou `{"estado":"fora_do_ar","alvo":"api.exemplo.com"}`, com `Content-Type: application/json` | 200 `{"ok":true,"estado":"...","alvo":"...","estados":[...]}` |
-| `GET /estado?set=feliz&alvo=x` | | Igual ao POST (atalho para o navegador) |
+| `GET /estado` | | `{"agentes":[...],"estado":"ocioso","alvo":"","harness":"","agente":"","estados":[...]}` |
+| `POST /estado` | `{"estado":"processando"}` ou `{"estado":"fora_do_ar","alvo":"api.exemplo.com"}`, com `Content-Type: application/json` | 200 com os mesmos campos do GET e `"ok":true`, referentes a quem enviou |
+| `GET /estado?set=feliz&alvo=x&harness=claude&agente=default` | | Igual ao POST (atalho para o navegador) |
 | `POST /imagem` | JPEG no corpo, `Content-Type: image/jpeg`, cabeçalho opcional `X-Segundos: 8` | 200 `{"ok":true,"imagem":"466x466","segundos":8.0}` |
 | `GET /configuracoes` | | Ajustes atuais e diagnóstico de relógio e rotação |
 | `POST /configuracoes` | Objeto JSON com os campos a alterar | Ajustes após salvar; **400** se inválidos |
 
 Estado desconhecido → **400** `{"ok":false,"erro":"estado desconhecido: x"}`.
+
+### Vários agentes
+
+Os campos opcionais `harness` e `agente` dizem quem está falando:
+
+```bash
+curl -X POST http://olhos.local/estado -H 'Content-Type: application/json' \
+  -d '{"estado":"processando","harness":"hermes-agent","agente":"marketing"}'
+```
+
+| `harness` | Rosto |
+|---|---|
+| `claude` (ou `claude-code`) | Clawd, o mascote em pixels |
+| `hermes-agent` (ou `hermes`) | A personagem com fones do Hermes Agent |
+| qualquer outro, ou nenhum | Os olhos de robô |
+
+O nome do agente aparece embaixo do rosto; sem ele, aparece o harness, se não tiver rosto próprio.
+Os dois campos têm até 24 caracteres e perdem os acentos.
+
+Com mais de um agente, eles se revezam a cada 6 s, com um pontinho para cada um embaixo. Quem envia
+um estado aparece na hora, mas `erro` e `recuperado` terminam a animação antes de dar a vez. Um
+agente sai após 30 minutos sem enviar nada, a menos que esteja em `fora_do_ar`. Cabem 8: o nono
+substitui o que está quieto há mais tempo. A lista não sobrevive a uma reinicialização da placa.
+
+As propostas de rosto estão em [`previews/agentes.html`](previews/agentes.html).
 
 ### Ajustes do display
 
@@ -150,14 +176,14 @@ Com os olhos ou o relógio visível, sacuda firmemente o display de um lado para
 
 Para conferir a leitura do sensor, envie `acel` e Enter no monitor serial a 115200 baud: o firmware imprime a aceleração dos três eixos em g. O comando `bateria` imprime a tensão, a carga estimada, o USB e a temperatura do chip. A serial também registra quando detecta uma sacudida.
 
-Os testes de lógica podem ser avaliados sem a placa: `g++ -std=c++17 -fsyntax-only tests/test_display_settings.cpp tests/test_accel_sample.cpp tests/test_shake_reaction.cpp`.
+Os testes de lógica podem ser avaliados sem a placa: `g++ -std=c++17 -fsyntax-only tests/*.cpp`. Os clientes da skill têm testes próprios: `python -m unittest tests/test_display_cli.py`.
 
 ### Nome do alvo
 
 O campo opcional `alvo` (qualquer estado) aparece embaixo dos olhos, na cor da animação.
 Até 16 caracteres em letra grande, até ~25 em letra menor; acima disso é cortado e termina em
 `..`. Letras acentuadas aparecem sem acento; outros caracteres não ASCII viram `?`. A tela mostra
-um alvo por vez: o último enviado. Um novo estado sem `alvo` limpa o nome.
+um alvo por agente: o último que ele enviou. Um novo estado sem `alvo` limpa o nome.
 
 ### Imagem
 
@@ -282,12 +308,18 @@ Qualquer agente que consiga fazer uma requisição HTTP serve: basta seguir o `S
 ```
 platformio.ini                  ambientes olhos e teste_hw
 src/olhos/main.cpp              animação, estados, touch, comandos pela serial
+src/olhos/agents.h              agentes e rodízio
+src/olhos/desenho.h             formas básicas e texto
+src/olhos/rosto*.h              rostos próprios (Clawd e a personagem de fones)
+src/olhos/json_text.h           leitor de textos JSON
 src/olhos/rede.cpp, rede.h      Wi-Fi, mDNS/DNS-SD, servidor HTTP
 src/olhos/wifi_secrets.example.h  modelo das credenciais (copie para wifi_secrets.h)
 src/teste_hw/main.cpp           teste de bancada da tela e do touch
 lib/waveshare_amoled/           inicialização da placa e driver da tela (código de terceiros)
 skills/agent-display/           skill para agentes de IA (SKILL.md + scripts)
 previews/monitoracao.html       preview no navegador das animações de monitoração
+previews/agentes.html           propostas de rosto por agente
+tests/                          testes que rodam sem a placa
 previews/mostradores.html       preview no navegador das opções de mostrador
 ```
 

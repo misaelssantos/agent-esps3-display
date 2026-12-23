@@ -7,6 +7,9 @@ Usage:
                                              | fora_do_ar | erro | recuperado (ou o nome do evento
                                              monitoring.target.down | monitoring.errors.new |
                                              monitoring.target.recovered); alvo: nome opcional na tela
+             [--harness <h>] [--agente <a>]   who is speaking: harness (claude, hermes-agent, kiro...) and
+                                             agent name (default, marketing...); defaults come from
+                                             AGENT_DISPLAY_HARNESS and AGENT_DISPLAY_AGENT
   display.py imagem <arquivo> [segundos] [-v]  show an image for N seconds (default 5, 0.5..120)
 
 Base URL: AGENT_DISPLAY_URL (default http://olhos.local). mDNS lookups can take
@@ -81,9 +84,25 @@ def load_image(path):
     return buf.getvalue()
 
 
+def take_option(args, name, default):
+    """Remove `name value` from args and return the value; None if the value is missing."""
+    if name not in args:
+        return default
+    i = args.index(name)
+    value = args[i + 1] if i + 1 < len(args) else None
+    del args[i:i + 2]
+    return value
+
+
 def main(argv):
-    verbose = "-v" in argv
-    args = [a for a in argv if a != "-v"]
+    args = list(argv)
+    who = {"harness": take_option(args, "--harness", os.environ.get("AGENT_DISPLAY_HARNESS", "")),
+           "agente": take_option(args, "--agente", os.environ.get("AGENT_DISPLAY_AGENT", ""))}
+    if None in who.values():
+        print("--harness and --agente need a value", file=sys.stderr)
+        return 2
+    verbose = "-v" in args
+    args = [a for a in args if a != "-v"]
     if not args:
         print(__doc__.strip(), file=sys.stderr)
         return 2
@@ -103,12 +122,13 @@ def main(argv):
         req = {"estado": cmd}
         if len(args) == 2:
             req["alvo"] = args[1]  # nome do alvo mostrado embaixo dos olhos
+        req.update({k: v for k, v in who.items() if v})
         body = None if cmd == "status" else json.dumps(req).encode()
         if body:
             headers = {"Content-Type": "application/json"}
         timeout = 5 if cmd == "status" else 2  # first check tolerates slow mDNS
     else:
-        print("usage: display.py status | <estado> [alvo] | imagem <arquivo> [segundos]", file=sys.stderr)
+        print("usage: display.py status | <estado> [alvo] [--harness h] [--agente a] | imagem <arquivo> [segundos]", file=sys.stderr)
         print("estados: %s" % ", ".join(STATES), file=sys.stderr)
         return 2
 
