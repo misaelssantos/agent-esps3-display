@@ -63,7 +63,7 @@ Na serial, para testes: `@hermes-agent/marketing processando`. Sem o prefixo, o 
 
 ## Rodízio
 
-- Cada agente fica 6 s na tela, na ordem em que chegou. Todos participam, inclusive os ociosos.
+- Cada agente fica 6 s na tela, na ordem em que chegou. Enquanto algum não estiver `feliz` nem `ocioso`, só esses se revezam; quem terminou aparece uma vez e sai da vez. Sem ninguém ocupado, todos participam. O toque passa por todos. (Alterado após o uso: antes, todos participavam sempre.)
 - Um comando novo coloca o agente na tela imediatamente, e o rodízio continua a partir dele.
 - `erro` e `recuperado` terminam a animação antes da troca. Comandos de outros agentes que chegarem nesse intervalo entram em seguida, na ordem de chegada. Um comando do próprio agente substitui a animação na hora.
 - O tempo de `erro` e `recuperado` só conta com o agente na tela. Ao fim, `erro` volta ao estado anterior **daquele agente**, e `recuperado` vai para `ocioso`.

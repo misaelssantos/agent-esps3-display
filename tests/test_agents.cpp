@@ -219,6 +219,55 @@ constexpr bool hidden_alert_is_not_on_screen() {
   return list.visible_alert();
 }
 
+// Quem terminou (feliz ou ocioso) aparece uma vez e sai da vez enquanto outro trabalha.
+constexpr bool resting_agents_leave_the_rotation() {
+  Agents list;
+  send(list, THINKING, "A", 0); send(list, IDLE, "B", 0); send(list, WAITING, "C", 0);
+  send(list, HAPPY, "D", 0);
+  assert(on_screen(list, "D"));
+  assert(!list.tick(5999, false, false));
+  assert(list.tick(6000, false, false) && on_screen(list, "A"));
+  assert(list.tick(12000, false, false) && on_screen(list, "C"));
+  assert(list.tick(18000, false, false) && on_screen(list, "A"));
+  return true;
+}
+
+constexpr bool only_busy_agent_stays_on_screen() {
+  Agents list;
+  send(list, HAPPY, "A", 0); send(list, THINKING, "B", 0);
+  for (uint32_t t = 1000; t <= 30000; t += 1000) assert(!list.tick(t, false, false) && on_screen(list, "B"));
+  assert(list.current().shown_ms == 30000);
+  return true;
+}
+
+constexpr bool tap_still_reaches_resting_agents() {
+  Agents list;
+  send(list, HAPPY, "A", 0); send(list, THINKING, "B", 0);
+  list.next();
+  assert(on_screen(list, "A"));
+  assert(list.tick(6000, false, false) && on_screen(list, "B"));
+  return true;
+}
+
+constexpr bool everyone_rotates_when_all_rest() {
+  Agents list;
+  send(list, HAPPY, "A", 0); send(list, THINKING, "B", 0);
+  send(list, IDLE, "B", 1000);
+  assert(list.tick(7000, false, false) && on_screen(list, "A"));
+  assert(list.tick(13000, false, false) && on_screen(list, "B"));
+  return true;
+}
+
+constexpr bool resting_news_waits_for_error_then_shows_once() {
+  Agents list;
+  send(list, THINKING, "A", 0); send(list, ST_ERROR, "A", 0); send(list, HAPPY, "B", 100);
+  assert(on_screen(list, "A"));
+  assert(list.tick(3300, false, false) && on_screen(list, "B"));
+  assert(list.tick(9300, false, false) && on_screen(list, "A"));
+  assert(!list.tick(15300, false, false) && on_screen(list, "A"));
+  return true;
+}
+
 static_assert(starts_with_placeholder(), "o estado inicial nao conta como agente");
 static_assert(blank_identity_is_anonymous(), "identificacao vazia e o agente anonimo");
 static_assert(aliases_and_case(), "apelidos e maiusculas do harness");
@@ -238,3 +287,8 @@ static_assert(works_across_millis_wrap(), "volta do contador de milissegundos");
 static_assert(tap_and_local_state(), "toque e estado local");
 static_assert(alert_covers_every_agent(), "alerta de qualquer agente");
 static_assert(hidden_alert_is_not_on_screen(), "alerta so do agente na tela");
+static_assert(resting_agents_leave_the_rotation(), "quem terminou sai da vez");
+static_assert(only_busy_agent_stays_on_screen(), "um so trabalhando fica na tela");
+static_assert(tap_still_reaches_resting_agents(), "toque alcanca quem terminou");
+static_assert(everyone_rotates_when_all_rest(), "sem ninguem trabalhando, todos rodam");
+static_assert(resting_news_waits_for_error_then_shows_once(), "novidade de quem terminou aparece uma vez");
