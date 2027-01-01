@@ -101,7 +101,8 @@ do evento de monitoração (`monitoring.target.down`, `monitoring.errors.new`,
 
 | Método e rota | Corpo / parâmetro | Resposta |
 |---|---|---|
-| `GET /` | | Ajuda em texto puro |
+| `GET /` | | Página de configuração |
+| `GET /ajuda` | | Ajuda em texto puro |
 | `GET /estado` | | `{"agentes":[...],"estado":"ocioso","alvo":"","harness":"","agente":"","estados":[...]}` |
 | `POST /estado` | `{"estado":"processando"}` ou `{"estado":"fora_do_ar","alvo":"api.exemplo.com"}`, com `Content-Type: application/json` | 200 com os mesmos campos do GET e `"ok":true`, referentes a quem enviou |
 | `GET /estado?set=feliz&alvo=x&harness=claude&agente=default` | | Igual ao POST (atalho para o navegador) |
@@ -126,6 +127,8 @@ curl -X POST http://olhos.local/estado -H 'Content-Type: application/json' \
 | `hermes-agent` (ou `hermes`) | A personagem com fones do Hermes Agent |
 | qualquer outro, ou nenhum | Os olhos de robô |
 
+O ajuste `animacao: "padrao"` mostra os olhos de robô para todos.
+
 O nome do agente aparece embaixo do rosto; sem ele, aparece o harness, se não tiver rosto próprio.
 Os dois campos têm até 24 caracteres e perdem os acentos.
 
@@ -139,6 +142,14 @@ substitui o que está quieto há mais tempo. A lista não sobrevive a uma reinic
 As propostas de rosto estão em [`previews/agentes.html`](previews/agentes.html).
 
 ### Ajustes do display
+
+Abra **http://olhos.local** no navegador do celular ou do computador para ajustar animação, brilho,
+relógio e rotação. Cada mudança é salva na hora. A página vem do próprio display e não precisa de
+internet. Se o nome não abrir, use o IP que aparece na tela ao conectar.
+
+Em **Animação**, escolha entre o rosto próprio de cada agente e os olhos de robô para todos. Com os
+olhos para todos, o nome do agente e o rodízio continuam. Essa opção fica só na página e na API; as
+outras também estão no painel de toque.
 
 Deslize do topo para baixo para abrir **Brilho**. Deslize para a esquerda para ir a **Relógio**, **Rotação** e **Bateria**, ou para a direita para voltar uma página. Na página Brilho, arraste fora da barra para navegar. Na página Relógio, os botões `−30`, `−1`, `+1`, `+30` ajustam os segundos até o protetor aparecer.
 
@@ -167,6 +178,7 @@ curl -X POST http://olhos.local/configuracoes -H 'Content-Type: application/json
 | `estilo_relogio` | `"digital"` (24 h), `"analogico"` (hora e minuto) ou `"hibrido"` (hora, data e status) | `"digital"` |
 | `inatividade_segundos` | 1–3600 s antes de o relógio aparecer | 60 |
 | `rotacao` | 0, 90, 180, 270 (graus) ou `"auto"` | 0 |
+| `animacao` | `"por_agente"` (rosto conforme o `harness`) ou `"padrao"` (olhos de robô para todos) | `"por_agente"` |
 
 As respostas também incluem `rotacao_atual`, `rotacao_auto_disponivel`, `hora_sincronizada` e `relogio_visivel` (somente leitura). Campos inválidos não alteram nenhum ajuste. Se o acelerômetro não responder ao ligar, o modo automático não pode ser selecionado pela tela e a API responde **503**; a rotação manual continua disponível. O modo automático espera a inclinação se estabilizar e mantém o ângulo com a tela deitada. Olhos, imagens, relógio, painel e toque giram juntos.
 

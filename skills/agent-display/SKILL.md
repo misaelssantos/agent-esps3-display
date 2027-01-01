@@ -69,7 +69,7 @@ curl -s -m 2 -X POST "http://<ip>/estado" -H 'Content-Type: application/json' \
 
 Instead of the options, you can set `AGENT_DISPLAY_HARNESS` and `AGENT_DISPLAY_AGENT`.
 
-- `claude` and `hermes-agent` have their own faces. Any other harness shows the robot eyes: nothing fails.
+- `claude` and `hermes-agent` have their own faces. Any other harness shows the robot eyes: nothing fails. With the setting `animacao: "padrao"` every agent shows the robot eyes; keep sending your identity anyway.
 - The agent name appears small at the bottom. Up to 24 characters; accents are removed.
 - With more than one agent, they take turns of 6 s, with one dot per agent at the bottom. While any
   agent is busy, those in `feliz` or `ocioso` show once and then leave the rotation, so send `feliz` or
@@ -163,7 +163,9 @@ Swipe down from the top to open **Ajustes** at **Brilho**. Swipe left to reach *
 On **Relógio**, tap the current style to cycle through **Digital**, **Analógico**, and **Híbrido**.
 The hybrid face shows local time in red, the date in green, and agent state, Wi-Fi, and the current target in amber.
 
-The panel and API share persistent settings. Only change them when the user asks. Use `GET /configuracoes` to inspect them and `POST /configuracoes` with a JSON object containing only the fields to change.
+The user can also change settings in a browser at the display's base URL (`http://olhos.local/`).
+
+The page, panel and API share persistent settings (`animacao` is not on the touch panel). Only change them when the user asks. Use `GET /configuracoes` to inspect them and `POST /configuracoes` with a JSON object containing only the fields to change.
 
 | Field | Accepted values | Default |
 |---|---|---|
@@ -172,6 +174,7 @@ The panel and API share persistent settings. Only change them when the user asks
 | `estilo_relogio` | `"digital"`, `"analogico"`, or `"hibrido"` | `"digital"` |
 | `inatividade_segundos` | Integer 1–3600: delay **before** the clock appears | 60 |
 | `rotacao` | Number 0, 90, 180, 270, or string `"auto"` | 0 |
+| `animacao` | `"por_agente"` (face chosen by `harness`) or `"padrao"` (robot eyes for every agent) | `"por_agente"` |
 
 ```bash
 base="${AGENT_DISPLAY_URL:-http://olhos.local}"

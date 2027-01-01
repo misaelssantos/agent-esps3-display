@@ -6,9 +6,11 @@
 //   identificação opcional do agente: "harness":"claude","agente":"default" (ou na query)
 //   POST http://olhos.local/imagem  corpo = JPEG (Content-Type: image/jpeg),
 //        cabecalho opcional X-Segundos: 5 (0,5..120)
+//   GET  http://olhos.local/        página de configuração (usa /configuracoes)
 // Descoberta: mDNS "olhos.local" e serviço DNS-SD _olhos._tcp (porta 80).
 #include "rede.h"
 #include "json_text.h"
+#include "pagina.h"
 #include <stdarg.h>
 
 #if __has_include("wifi_secrets.h")
@@ -209,7 +211,7 @@ static void handle_settings() {
     if (body.length() > 256) return send_error(413, "JSON maior que 256 bytes");
     display::Settings next;
     if (strlen(body.c_str()) != body.length() || !display::parse_settings(body.c_str(), settings_get(), next))
-      return send_error(400, "ajustes invalidos: brilho 1..100, relogio true/false, estilo_relogio digital/analogico/hibrido, inatividade_segundos 1..3600, rotacao 0/90/180/270/auto");
+      return send_error(400, "ajustes invalidos: brilho 1..100, relogio true/false, estilo_relogio digital/analogico/hibrido, inatividade_segundos 1..3600, rotacao 0/90/180/270/auto, animacao por_agente/padrao");
     if (next.rotation == display::Rotation::Auto && !settings_accel() &&
         settings_get().rotation != display::Rotation::Auto)
       return send_error(503, "sensor de orientacao indisponivel; use rotacao manual");
@@ -223,6 +225,7 @@ static void handle_settings() {
   out += display::clock_style_id(s.clock_style);
   out += "\",\"inatividade_segundos\":" + String(s.idle_seconds) + ",\"rotacao\":";
   out += s.rotation == display::Rotation::Auto ? String("\"auto\"") : String(display::rotation_degrees(s.rotation));
+  out += s.default_face ? ",\"animacao\":\"padrao\"" : ",\"animacao\":\"por_agente\"";
   out += ",\"rotacao_atual\":" + String(settings_turn() * 90);
   out += settings_accel() ? ",\"rotacao_auto_disponivel\":true" : ",\"rotacao_auto_disponivel\":false";
   out += settings_clock_visible() ? ",\"relogio_visivel\":true" : ",\"relogio_visivel\":false";
@@ -249,12 +252,18 @@ static void handle_image() {
 }
 
 static void handle_root() {
+  server.sendHeader("Cache-Control", "no-cache");  // a página muda junto com o firmware
+  server.send_P(200, "text/html; charset=utf-8", PAGINA);
+}
+
+static void handle_help() {
   String t = "olhos de robo\n\n"
+             "GET  /                    pagina de configuracao\n"
              "GET  /estado              estado atual\n"
              "POST /estado              {\"estado\":\"<nome>\"}\n"
              "                          opcionais: alvo, harness, agente\n"
              "GET  /estado?set=<nome>   atalho para o navegador\n"
-             "GET  /configuracoes      brilho, relogio e rotacao\n"
+             "GET  /configuracoes      brilho, relogio, rotacao e animacao\n"
              "POST /configuracoes      ajustes parciais em JSON\n"
              "POST /imagem              corpo = JPEG (Content-Type: image/jpeg), X-Segundos: 5\n\n"
              "estados:";
@@ -295,6 +304,7 @@ static void start_services() {
     net_log("mDNS falhou");
   }
   server.on("/", handle_root);
+  server.on("/ajuda", handle_help);
   server.on("/estado", handle_estado);
   server.on("/configuracoes", handle_settings);
   server.on("/imagem", HTTP_POST, handle_image, handle_image_upload);
