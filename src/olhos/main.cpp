@@ -552,8 +552,13 @@ static void draw_label(uint16_t *buf, int y0, int rows, const char *label, float
   draw_text(buf, y0, rows, s, N / 2.f, top, k, 1e9f, c, alpha);
 }
 
+// rosto na tela: o do harness, a menos que o ajuste peça a animação padrão
+static FaceKind shown_face(const char *harness) {
+  return settings.default_face ? FaceKind::Default : face_for(harness);
+}
+
 static Color brand_color(const char *harness) {
-  switch (face_for(harness)) {
+  switch (shown_face(harness)) {
     case FaceKind::Clawd: return {217, 119, 87};
     case FaceKind::Hermes: return {255, 215, 0};
     default: return {0, 190, 255};
@@ -566,7 +571,7 @@ static void draw_identity(uint16_t *buf, int y0, int rows) {
   draw_label(buf, y0, rows, a.target, 340.f, 3, fx_text_col, fx_text_alpha);
   const float alpha = 1.f - net_ui;  // o log do Wi-Fi ocupa o mesmo lugar
   if (alpha < 0.01f) return;
-  const char *name = a.name[0] || face_for(a.harness) != FaceKind::Default ? a.name : a.harness;
+  const char *name = a.name[0] || shown_face(a.harness) != FaceKind::Default ? a.name : a.harness;
   draw_label(buf, y0, rows, name, a.target[0] ? 376.f : 366.f, 2,
              mixc(brand_color(a.harness), C_WHITE, 0.35f), 0.75f * alpha);
   if (agents.count() < 2) return;
@@ -697,7 +702,7 @@ static void render(float dizzy_t) {
   Color col = draw_col;
   // tontura e comemoração do Wi-Fi usam sempre os olhos
   const Agent &agent = agents.current();
-  const FaceKind face = dizzy_t >= 0.f || celebrating ? FaceKind::Default : face_for(agent.harness);
+  const FaceKind face = dizzy_t >= 0.f || celebrating ? FaceKind::Default : shown_face(agent.harness);
   if (face != FaceKind::Default) {
     const Mood mood = make_mood(state, state_t, brand_color(agent.harness));
     if (face == FaceKind::Clawd) clawd_prepare(mood);

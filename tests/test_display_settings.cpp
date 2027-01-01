@@ -86,6 +86,22 @@ constexpr bool hybrid_style_keeps_existing_settings() {
 
 static_assert(hybrid_style_keeps_existing_settings(), "hybrid style persists alongside legacy styles");
 
+constexpr bool default_face_keeps_existing_settings() {
+  using namespace display;
+  const Settings old = unpack(0x300ca0u);  // saved before the setting existed
+  Settings next;
+  if (old.default_face || old.brightness != 32) return false;
+  if (!parse_settings(R"({"animacao":"padrao"})", old, next) || !next.default_face || next == old) return false;
+  if (next.brightness != 32 || next.idle_seconds != 12 || !(unpack(pack(next)) == next)) return false;
+  for (const char *bad : {R"({"animacao":"clawd"})", R"({"animacao":true})",
+                         R"({"animacao":"padrao","animacao":"por_agente"})"})
+    if (parse_settings(bad, next, next) || !next.default_face) return false;
+  return parse_settings(R"({"animacao":"por_agente"})", next, next) && next == old &&
+         unpack(0x4300ca0u) == Settings{};
+}
+
+static_assert(default_face_keeps_existing_settings(), "animation choice persists alongside legacy records");
+
 constexpr bool settings_pages_follow_horizontal_swipes() {
   using namespace display;
   SettingsPanel panel;

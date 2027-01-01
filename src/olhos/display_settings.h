@@ -27,27 +27,29 @@ struct Settings {
   int idle_seconds = 60;
   Rotation rotation = Rotation::Deg0;
   ClockStyle clock_style = ClockStyle::Digital;
+  bool default_face = false;  // robot eyes for every agent, ignoring its harness
 
   constexpr bool operator==(const Settings &b) const {
     return brightness == b.brightness && clock == b.clock &&
-           idle_seconds == b.idle_seconds && rotation == b.rotation && clock_style == b.clock_style;
+           idle_seconds == b.idle_seconds && rotation == b.rotation && clock_style == b.clock_style &&
+           default_face == b.default_face;
   }
 };
 
 constexpr int rotation_degrees(Rotation r) { return static_cast<int>(r) * 90; }
 constexpr bool in_range(int n, int lo, int hi) { return n >= lo && n <= hi; }
 
-// Bit 24 extends the clock style. Older records leave it clear.
+// Bit 24 extends the clock style and bit 25 is default_face. Older records leave them clear.
 constexpr uint32_t pack(const Settings &s) {
   return s.brightness | (uint32_t(s.clock) << 7) |
          (uint32_t(s.idle_seconds) << 8) | (uint32_t(s.rotation) << 20) |
-         (uint32_t(s.clock_style) << 23);
+         (uint32_t(s.clock_style) << 23) | (uint32_t(s.default_face) << 25);
 }
 
 constexpr Settings unpack(uint32_t word) {
   const Settings s{int(word & 127), bool(word & 128), int((word >> 8) & 4095), Rotation((word >> 20) & 7),
-                   ClockStyle((word >> 23) & 3)};
-  return !(word >> 25) && in_range(s.brightness, min_brightness, max_brightness) &&
+                   ClockStyle((word >> 23) & 3), bool((word >> 25) & 1)};
+  return !(word >> 26) && in_range(s.brightness, min_brightness, max_brightness) &&
          in_range(s.idle_seconds, min_idle, max_idle) && s.rotation <= Rotation::Auto &&
          s.clock_style <= ClockStyle::Hybrid ? s : Settings{};
 }
@@ -86,6 +88,7 @@ constexpr bool parse_settings(const char *p, const Settings &base, Settings &out
     else if (match("\"inatividade_segundos\"")) field = 4;
     else if (match("\"rotacao\"")) field = 8;
     else if (match("\"estilo_relogio\"")) field = 16;
+    else if (match("\"animacao\"")) field = 32;
     else return false;
     if ((seen & field) || !take(':')) return false;
     seen |= field;
@@ -103,6 +106,10 @@ constexpr bool parse_settings(const char *p, const Settings &base, Settings &out
       if (match("\"digital\"")) next.clock_style = ClockStyle::Digital;
       else if (match("\"analogico\"")) next.clock_style = ClockStyle::Analog;
       else if (match("\"hibrido\"")) next.clock_style = ClockStyle::Hybrid;
+      else return false;
+    } else if (field == 32) {
+      if (match("\"padrao\"")) next.default_face = true;
+      else if (match("\"por_agente\"")) next.default_face = false;
       else return false;
     } else if (match("\"auto\"")) {
       next.rotation = Rotation::Auto;
